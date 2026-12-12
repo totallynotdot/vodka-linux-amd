@@ -42,12 +42,14 @@ jobs:
           node-version: '24'
       - name: Install native and cross-build dependencies
         run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main' | sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18 libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y clang-21 lld-21 libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
           # Ubuntu exposes the MSVC-compatible drivers in LLVM's versioned bin directory.
-          test -x /usr/lib/llvm-18/bin/clang-cl
-          test -x /usr/lib/llvm-18/bin/lld-link
-          echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
+          test -x /usr/lib/llvm-21/bin/clang-cl
+          test -x /usr/lib/llvm-21/bin/lld-link
+          echo '/usr/lib/llvm-21/bin' >> "$GITHUB_PATH"
           npm install --global pnpm@11.21.0
           cargo install cargo-xwin --locked --version 0.24.2
       - name: Install DXC
