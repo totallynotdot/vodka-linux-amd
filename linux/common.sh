@@ -342,9 +342,44 @@ vodka_detect_amd_device_filter() {
     fi
   fi
   case "${best_dev,,}" in
-    0x7550) printf 'RX 9070\n' ;;
+    0x7550) printf 'RX 9070 XT\n' ;;
+    0x7551) printf 'RX 9070\n' ;;
+    0x7552) printf 'RX 9070 GRE\n' ;;
+    0x7590) printf 'RX 9060 XT\n' ;;
+    0x7591) printf 'RX 9060\n' ;;
+    0x744c) printf 'RX 7900\n' ;;
+    0x7448) printf 'RX 7900 GRE\n' ;;
+    0x747e) printf 'RX 7800 XT\n' ;;
+    0x7470) printf 'RX 7700 XT\n' ;;
+    0x7480) printf 'RX 7600\n' ;;
+    0x73a5) printf 'RX 6950 XT\n' ;;
+    0x73bf) printf 'RX 6800\n' ;;
+    0x73df) printf 'RX 6700 XT\n' ;;
+    0x73ff) printf 'RX 6600\n' ;;
     *) ;;
   esac
+}
+
+# Return 0 when an AMD RDNA 4 (GFX12 / RX 9000-series) discrete GPU is detected.
+# RDNA 2 / RDNA 3 GPUs lack native FP8 FSR 4 hardware and should default to FSR 3.1
+# unless the user explicitly sets PROTON_FSR4_UPGRADE=1.
+vodka_is_rdna4() {
+  local card vend dev
+  for card in /sys/class/drm/card[0-9]*; do
+    [[ -f "$card/device/vendor" && -f "$card/device/device" ]] || continue
+    vend="$(<"$card/device/vendor")"
+    [[ "${vend,,}" == "0x1002" ]] || continue
+    dev="$(<"$card/device/device")"
+    case "${dev,,}" in
+      0x755*|0x756*|0x757*|0x758*|0x759*) return 0 ;;
+    esac
+  done
+  if command -v vulkaninfo >/dev/null 2>&1; then
+    if vulkaninfo --summary 2>/dev/null | grep -qiE 'GFX12|RX 90[67]0'; then
+      return 0
+    fi
+  fi
+  return 1
 }
 
 vodka_wine_system32_dir() {

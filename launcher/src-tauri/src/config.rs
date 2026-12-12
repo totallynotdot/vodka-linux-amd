@@ -122,7 +122,7 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: !on_linux,
             mfg_unlocker: PathBuf::new(),
-            fsr4_upgrade: on_linux,
+            fsr4_upgrade: false,
             radv_transfer_queue: on_linux,
             mouse_raw_thread: !on_linux,
             vkd3d_device_filter: String::new(),
@@ -146,12 +146,27 @@ impl Default for Theme {
     }
 }
 
+/// Use the Windows display language, which may differ from the regional format.
+pub fn system_language() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
+        let mut name = [0u16; 85];
+        // SAFETY: the default sort ID is zero. The binding supplies the buffer length.
+        let n = unsafe { LCIDToLocaleName(u32::from(GetUserDefaultUILanguage()), Some(&mut name), 0) };
+        if n > 1 {
+            return String::from_utf16(&name[..n as usize - 1]).ok();
+        }
+    }
+    None
+}
+
 fn default_language() -> String {
-    "en".into()
+    "auto".into()
 }
 
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
-    "en", "zh-CN", "zh-TW", "es", "pt-BR", "fr", "de", "ru", "it", "pl", "tr", "ko",
+    "auto", "ar", "en", "zh-CN", "zh-TW", "es", "pt-BR", "fr", "de", "ru", "it", "pl", "tr", "ko",
 ];
 
 pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
@@ -286,6 +301,7 @@ impl Config {
                 if vram_gb >= 11.0 {
                     launch.console = "series-x".into();
                 }
+                launch.fsr4_upgrade = primary.is_rdna4();
                 if gpus.len() >= 2 && primary.discrete && !primary.filter_name.is_empty() {
                     launch.vkd3d_device_filter = primary.filter_name.clone();
                 }
@@ -733,6 +749,24 @@ mod tests {
             config.validate().unwrap_err().to_string(),
             "Choose a supported DLSS INT8 mode"
         );
+    }
+
+    #[test]
+    fn launcher_language_follows_windows_unless_explicitly_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        for (json, expected) in [
+            ("{}", "auto"),
+            (r#"{"language":"en"}"#, "en"),
+            (r#"{"language":"ar"}"#, "ar"),
+            (r#"{"language":"unknown"}"#, "auto"),
+        ] {
+            fs::write(&path, json).unwrap();
+            let config = Config::load(dir.path()).unwrap();
+            assert_eq!(config.language, expected);
+            assert_eq!(config.launch.game_language, "auto");
+            config.validate().unwrap();
+        }
     }
 
     #[test]

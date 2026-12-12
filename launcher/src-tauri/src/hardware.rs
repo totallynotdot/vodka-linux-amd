@@ -24,6 +24,22 @@ pub struct LinuxGpu {
     pub driver_version: Option<(u32, u32, u32)>,
 }
 
+impl LinuxGpu {
+    /// Returns true when the adapter is an AMD RDNA 4 (GFX12 / RX 9000-series) GPU
+    /// with native FP8 FSR 4 hardware support.
+    #[allow(dead_code)]
+    pub fn is_rdna4(&self) -> bool {
+        if self.vendor != 0x1002 {
+            return false;
+        }
+        if matches!(self.device, 0x7550..=0x759f) {
+            return true;
+        }
+        let upper = self.name.to_ascii_uppercase();
+        upper.contains("GFX12") || upper.contains("9070") || upper.contains("9060") || upper.contains("RDNA 4")
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn strip_radv_suffix(name: &str) -> String {
     if let Some((base, rest)) = name.rsplit_once(" (")
@@ -61,13 +77,24 @@ fn parse_semver3(raw: &str) -> Option<(u32, u32, u32)> {
 #[cfg(target_os = "linux")]
 fn known_gpu_name(vendor: u32, device: u32) -> Option<&'static str> {
     match (vendor, device) {
+        // RDNA 4 (Navi 48 / Navi 44)
         (0x1002, 0x7550) => Some("AMD Radeon RX 9070 XT"),
         (0x1002, 0x7551) => Some("AMD Radeon RX 9070"),
+        (0x1002, 0x7552) => Some("AMD Radeon RX 9070 GRE"),
         (0x1002, 0x7590) => Some("AMD Radeon RX 9060 XT"),
+        (0x1002, 0x7591) => Some("AMD Radeon RX 9060"),
+        // RDNA 3 (Navi 31 / Navi 32 / Navi 33)
         (0x1002, 0x744c) => Some("AMD Radeon RX 7900 XTX / XT"),
+        (0x1002, 0x7448) => Some("AMD Radeon RX 7900 GRE"),
         (0x1002, 0x747e) => Some("AMD Radeon RX 7800 XT"),
         (0x1002, 0x7470) => Some("AMD Radeon RX 7700 XT"),
+        (0x1002, 0x7480) => Some("AMD Radeon RX 7600 XT / 7600"),
+        (0x1002, 0x7483) => Some("AMD Radeon RX 7600M / 7600S"),
+        // RDNA 2 (Navi 21 / Navi 22 / Navi 23)
+        (0x1002, 0x73a5) => Some("AMD Radeon RX 6950 XT"),
         (0x1002, 0x73bf) => Some("AMD Radeon RX 6800 / 6900"),
+        (0x1002, 0x73df) => Some("AMD Radeon RX 6700 XT / 6750 XT"),
+        (0x1002, 0x73ff) => Some("AMD Radeon RX 6600 / 6600 XT / 6650 XT"),
         _ => None,
     }
 }
@@ -431,7 +458,30 @@ GPU1:
         assert_eq!(gpus.len(), 2);
         assert_eq!(gpus[0].filter_name, "AMD Radeon RX 9070 XT");
         assert!(gpus[0].discrete);
+        assert!(gpus[0].is_rdna4());
+        assert!(!gpus[1].is_rdna4());
         assert_eq!(gpus[0].vram_bytes, 16 << 30);
         assert_eq!(gpus[0].driver_version, Some((26, 3, 2)));
+    }
+
+    #[test]
+    fn distinguishes_rdna4_from_rdna2_and_rdna3() {
+        let mk = |vendor, device, name: &str| LinuxGpu {
+            name: name.into(),
+            filter_name: name.into(),
+            vendor,
+            device,
+            vram_bytes: 16 << 30,
+            discrete: true,
+            driver_name: Some("radv".into()),
+            driver_info: None,
+            driver_version: None,
+        };
+        assert!(mk(0x1002, 0x7550, "AMD Radeon RX 9070 XT (RADV GFX1201)").is_rdna4());
+        assert!(mk(0x1002, 0x7590, "AMD Radeon RX 9060 XT (RADV GFX1200)").is_rdna4());
+        assert!(!mk(0x1002, 0x744c, "AMD Radeon RX 7900 XTX (RADV NAVI31)").is_rdna4());
+        assert!(!mk(0x1002, 0x747e, "AMD Radeon RX 7800 XT (RADV NAVI32)").is_rdna4());
+        assert!(!mk(0x1002, 0x73bf, "AMD Radeon RX 6800 XT (RADV NAVI21)").is_rdna4());
+        assert!(!mk(0x10de, 0x2684, "NVIDIA GeForce RTX 4090").is_rdna4());
     }
 }

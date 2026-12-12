@@ -2,7 +2,9 @@
 
 `main` starts at Mhyster/vodka-linux-amd `f0054074d57208c3b8537abefbf163ed9c7629f4`
 (upstream v0.6.3). `zen3` starts at zValiant/vodka-linux-amd-zen3
-`6dbe0766ff62d012abafcec06b28f3d7612569bb` (v0.6.1). Both retain full history.
+`6dbe0766ff62d012abafcec06b28f3d7612569bb`, then incorporates upstream v0.6.3
+(`b41937665944205050d39aca516887a53b2796c9`) as its initial caught-up baseline.
+Both retain full history.
 Only skuza-oss/vodka's `main` is tracked after initialization. Neither destination
 is merged into the other. The existing `previous` remote is not used by automation.
 
@@ -12,8 +14,9 @@ snapshot stays fixed while that PR is open. Merge commits preserve ancestry;
 the bot never force-pushes or chooses conflict resolutions. Closing a sync PR
 without merging pauses that destination until you reopen it.
 
-The initial Zen 3 catch-up has 11 conflicted files. Its PR will remain blocked
-until those are resolved; main can continue independently. Tests do not establish
+The initial Zen 3 catch-up conflicts have been resolved in the branch baseline,
+retaining Zen 3 and XeFG changes alongside the v0.6.3 Linux integration. Future
+conflicts block only the affected destination. Tests do not establish
 GPU/gameplay compatibility. No game files or GPU are required by CI.
 
 ## One-time owner setup
@@ -54,7 +57,8 @@ git push --atomic origin main zen3
    requirements disabled. Select the `fork-checks` check from GitHub Actions.
 7. Add Actions variable `UPSTREAM_SYNC_ENABLED=true`. In Actions → Sync upstream
    → Run workflow, choose branch `main`, target `both`, and uncheck `dry_run`.
-   Inspect the run summary and the Zen 3 catch-up PR.
+   Inspect the run summary; both branches should be current at upstream v0.6.3.
+   Later upstream changes create independent sync PRs.
 
 The setting names and behavior are documented in
 [GitHub App authentication](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/making-authenticated-api-requests-with-a-github-app-in-a-github-actions-workflow),

@@ -136,7 +136,7 @@ if [[ "$GPU_VENDOR" == "amd" ]]; then
   if [[ -n "$AMD_FILTER" ]]; then
     export VKD3D_FILTER_DEVICE_NAME="$AMD_FILTER"
   fi
-  if vodka_proton_has_fsr4 "$PROTON_DIR"; then
+  if vodka_proton_has_fsr4 "$PROTON_DIR" && vodka_is_rdna4; then
     export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-1}"
   fi
   if [[ -z "${LARP_FSR_PATH:-}" ]]; then
