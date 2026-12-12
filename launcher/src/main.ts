@@ -299,12 +299,9 @@ function frameGeneratorOptions(): SegmentedOption[] {
 
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
-  const xessNonIntel = gen === 'xess' && !isIntelGpu()
   const fsrOnly2x = gen === 'fsr' || (gen === 'default' && isAmdGpu())
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
-    ? 'FSR Frame Generation supports 2× only.'
-    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
+  if (!fsrOnly2x) return segmentedTitleControls.frame_generation
+  const reason = 'FSR Frame Generation supports 2× only.'
   return segmentedTitleControls.frame_generation.map(opt =>
     opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
   )
@@ -601,8 +598,8 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
 
-  // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
+  // Clamp 3x/4x down to 2x when switching to FSR (2x-only).
+  if (key === 'frame_generator' && nextValue === 'fsr') {
     const fg = settingValue('frame_generation')
     if (fg === '3x' || fg === '4x') {
       values.frame_generation = '2x'
@@ -1323,8 +1320,8 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         t('Frame generation'),
-        !fgOff && gen === 'xess' && !isIntelGpu()
-          ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
+        !fgOff && gen === 'xess'
+          ? 'Intel XeSS inserts 1–3 generated frames (2×–4×) via XeFG.'
           : !fgOff && (gen === 'fsr' || (gen === 'default' && isAmdGpu()))
             ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
             : 'Inserts generated frames between rendered ones.',
