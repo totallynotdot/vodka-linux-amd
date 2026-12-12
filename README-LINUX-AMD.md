@@ -36,13 +36,13 @@ Native Linux + AMD Radeon & Zen 3 fork of [Mhyster/vodka-linux-amd](https://gith
 
 ## Quick Install
 
-### Option A — Prebuilt Release Tarball (Fastest)
+### Option A — Prebuilt Release Tarball (Fastest, Zen 3 / `znver3`)
 
-1. Download `vodka-v0.5.5-linux-amd.tar.gz` from the **Releases** page.
+1. Download `vodka-v0.6.1-linux-amd-zen3.tar.gz` (and `SHA256SUMS.txt` to verify) from the **Releases** page. *(Prebuilt binary targets AMD Zen 3 / Ryzen 5000+ via `-C target-cpu=znver3`; for older CPUs, use Option B with `TARGET_CPU=x86-64-v3`.)*
 2. Extract and run the installer:
    ```bash
-   tar -xzf vodka-v0.5.5-linux-amd.tar.gz
-   cd vodka-v0.5.5-linux-amd
+   tar -xzf vodka-v0.6.1-linux-amd-zen3.tar.gz
+   cd vodka-v0.6.1-linux-amd-zen3
    ./linux/install.sh
    ```
 3. Open your desktop app finder and launch **`GTA VI - Vodka - Linux`**.
@@ -79,9 +79,17 @@ cd vodka-linux-amd-zen3
 - `F10` — In-game Settings & Controls menu
 - `Alt+Enter` — Toggle Borderless / Windowed
 
-## Credits
+## Credits & Code Attribution
 
-- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** — upstream VODKA compatibility layer (`v0.6.1`).
-- **[Mhyster/vodka-linux-amd](https://github.com/Mhyster/vodka-linux-amd)** — Linux/AMD Radeon/RADV port, native launcher, and RADV facial/coherent-views fixes.
-- **[freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp)** — XeFG 3×/4× Multi-Frame Generation unlock (`LARP_XEFG_UNLOCK_MFG`).
-- **[oneroa/larp-zen3](https://github.com/oneroa/larp-zen3)** — Zen 3 AVX2/zero-alloc/audio optimizations and `slot_ensure` / `jobpool` stability fixes.
+All incorporated projects are licensed under **GPL-3.0-or-later**:
+
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** — upstream VODKA compatibility layer (`v0.6.1`: nightclub shader retirement, iPixzl texture streaming / async residency / upload arenas / TLSF search, direct VRAM writes, GPU compute detiling, sparse alias-pool, heap compaction, Fat LTO).
+- **[Mhyster/vodka-linux-amd](https://github.com/Mhyster/vodka-linux-amd)** — Linux/AMD Radeon/RADV port, native Tauri 2 / GTK3 / WebKit2GTK launcher (`launcher/`), SM 6.6 `0aa7934094794dbf.compute.hlsl` facial/mouth fix, `LARP_COHERENT_VIEWS`, `LARP_FG_MIDFRAME`, and Wine/RADV stability patches.
+- **[freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp)** *(commit `a9dfd49`)* — ported `LARP_XEFG_UNLOCK_MFG`, `unlock_mfg_enabled()`, and `unlock_mfg()` in `crates/larp-gpu/src/xefg.rs` to unlock 3×/4× Intel XeFG Multi-Frame Generation and double-buffered output ring on non-Intel GPUs (XeSS SDK 3.x `libxess_fg.dll`).
+- **[oneroa/larp-zen3](https://github.com/oneroa/larp-zen3)** *(commits `bfe63eb`, `43d62d5`, `d8d416d`, `3436d50`, `eb0770f`)* — ported Zen 3 performance, audio, and stability patches:
+  - AVX2 32-byte `changed_runs_avx2` shadow diff in `crates/larp-gpu/src/shadow.rs` *(originally from `larp-amd`)*.
+  - Zero-alloc `merge_release_ranges` / `Cow` flight `release()` in `crates/larp-gpu/src/host.rs` and zero-clone `layout` borrow in `mips::detile()` (`crates/larp-gpu/src/mips.rs`).
+  - Atomic XMA `Context::set_field()` in `crates/larp-hle/src/modules/audio.rs` *(originally from `RicerBoy/DropItLikeItsHot`)*.
+  - `RangeAllocator` `slot_ensure` anti-hang lock + `is_free_node` `0xFFFF` guard in `crates/larp-game/src/hooks.rs` & `apps/larp/src/hooks.rs` *(originally from `lobomfz/VIctory-xmem #466`)*.
+  - Parallel-for batch-context job-pool scaling (`LARP_JOBPOOL_SCALE=4`) in `crates/larp-game/src/hooks.rs` & `apps/larp/src/jobpool.rs` *(originally from `Lumice/warp-linux`)*.
+  - Release build tuning (`codegen-units = 1` in `Cargo.toml`, `TARGET_CPU=znver3` in `linux/build.sh`).
