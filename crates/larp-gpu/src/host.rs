@@ -782,7 +782,9 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
-    crate::drivercache::start();
+    if !on_wine() && larp_shader::emit::host_nvidia() {
+        crate::drivercache::start();
+    }
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
     let finished = finished();
@@ -4764,7 +4766,17 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+/// Maximum host lists allowed in flight ahead of the lander (`LARP_LATE_MOST`, default 512).
+fn late_most() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("LARP_LATE_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(512)
+            .clamp(64, 2048)
+    })
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -4811,21 +4823,78 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
 /// With diagnostics, each range that is no longer held though a flight
 /// still in the air declared it is said (`crate::shadow::RACE` 0), and
 /// ranges that were released twice are counted (1) either way.
+/// Adds ranges not already present, retaining a borrowed slice when no
+/// new range is needed. The callback receives each duplicate in input order.
+fn merge_release_ranges(
+    into: &mut std::borrow::Cow<'_, [(usize, usize)]>,
+    ranges: &[(usize, usize)],
+    mut duplicate: impl FnMut((usize, usize)),
+) {
+    for &range in ranges {
+        if into.contains(&range) {
+            duplicate(range);
+        } else {
+            into.to_mut().push(range);
+        }
+    }
+}
+
+#[cfg(test)]
+mod release_range_tests {
+    use super::merge_release_ranges;
+    use std::borrow::Cow;
+
+    #[test]
+    fn duplicate_ranges_keep_the_borrowed_slice() {
+        let back = [(4, 8), (12, 16)];
+        let closed = [(4, 8), (12, 16)];
+        let mut merged = Cow::Borrowed(&back[..]);
+        let mut duplicates = Vec::new();
+
+        merge_release_ranges(&mut merged, &closed, |range| duplicates.push(range));
+
+        assert!(matches!(merged, Cow::Borrowed(_)));
+        assert_eq!(&*merged, &back);
+        assert_eq!(duplicates, closed);
+    }
+
+    #[test]
+    fn new_ranges_clone_only_when_the_merge_is_needed() {
+        let back = [(4, 8), (12, 16)];
+        let closed = [(4, 8), (20, 24)];
+        let mut merged = Cow::Borrowed(&back[..]);
+        let mut duplicates = Vec::new();
+
+        merge_release_ranges(&mut merged, &closed, |range| duplicates.push(range));
+
+        assert!(matches!(merged, Cow::Owned(_)));
+        assert_eq!(&*merged, &[(4, 8), (12, 16), (20, 24)]);
+        assert_eq!(duplicates, [(4, 8)]);
+    }
+}
+
 fn release(flight: &Flight) {
-    let mut all: Vec<Declared> = flight.back.clone();
+    // Borrow ranges in the common case; allocate only when ranges from
+    // back and closed need to be merged for the same shadow.
+    let mut all: Vec<(
+        &std::sync::Arc<crate::shadow::Shadow>,
+        std::borrow::Cow<'_, [(usize, usize)]>,
+    )> = flight
+        .back
+        .iter()
+        .map(|(shadow, ranges)| (shadow, std::borrow::Cow::Borrowed(ranges.as_slice())))
+        .collect();
     for (shadow, ranges, _) in &flight.closed {
         match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
             Some((_, list)) => {
-                for range in ranges {
-                    if list.contains(range) {
-                        let number = flight.number;
-                        crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
-                    } else {
-                        list.push(*range);
-                    }
-                }
+                let number = flight.number;
+                merge_release_ranges(list, ranges, |range| {
+                    crate::shadow::race(1, || {
+                        format!("flight {number}: {range:x?} both written and closed, or closed twice")
+                    });
+                });
             }
-            None => all.push((shadow.clone(), ranges.clone())),
+            None => all.push((shadow, std::borrow::Cow::Borrowed(ranges.as_slice()))),
         }
     }
     for (shadow, ranges) in &all {
@@ -4835,7 +4904,7 @@ fn release(flight: &Flight) {
     {
         let open: Vec<(&std::sync::Arc<crate::shadow::Shadow>, (usize, usize))> = all
             .iter()
-            .flat_map(|(shadow, ranges)| ranges.iter().map(move |&range| (shadow, range)))
+            .flat_map(|(shadow, ranges)| ranges.iter().map(move |&range| (*shadow, range)))
             .filter(|(shadow, range)| !shadow.holds(*range))
             .collect();
         if open.is_empty() {
@@ -10618,6 +10687,8 @@ impl Host {
             crate::list::recycle(lists, &order);
             return None;
         };
+        let submitted_queue = sent.queue;
+        let submitted_lists = order.len();
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -10657,16 +10728,21 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            let limit = late_most();
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
+        }
+        // Notify closed-loop FG midframe pacer (`LARP_FG_MIDFRAME`) when lists land on GRAPHICS.
+        if submitted_queue == crate::queues::GRAPHICS {
+            crate::dlssfg::graphics_submitted(self, submitted_lists);
         }
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
@@ -14468,7 +14544,7 @@ unsafe extern "system" {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
+pub fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};

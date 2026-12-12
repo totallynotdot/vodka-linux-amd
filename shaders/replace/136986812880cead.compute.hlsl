@@ -279,6 +279,8 @@ void light(Cbv e, Buffer<float4> colours, uint i, float3 q, inout float3 s)
     s = ns;
 }
 
+// [WaveSize(32)]: host waves of 32 lanes on every GPU (AMD RDNA included).
+[WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 {

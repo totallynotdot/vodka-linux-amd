@@ -883,6 +883,7 @@ impl Shader {
             .collect();
         self.m.set_strict_outputs(strict_outputs);
         self.m.set_allow_fmad_contract(fast_fp);
+        self.m.set_wave_size(self.wave_size);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);

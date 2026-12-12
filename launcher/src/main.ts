@@ -28,6 +28,7 @@ import {
   isBinarySwitchDef,
   keybindGroups,
   launchFields,
+  linuxLaunchFields,
   pathFields,
   pathsReady,
   postfxFields,
@@ -76,6 +77,7 @@ import type {
   ProcessKind,
   ProcessStatus,
   PromptStyle,
+  ProtonInstall,
   RuntimeProgress,
   SaveSource,
   SetupCheck,
@@ -139,6 +141,7 @@ let boot: Bootstrap
 let config: Config
 let tab: Tab = 'Play'
 let hardware: Hardware | undefined
+let protons: ProtonInstall[] = []
 let values: Values = {}
 let definitions = new Map<string, Definition>()
 let process: ProcessStatus | undefined
@@ -176,6 +179,8 @@ let pathStates: Record<keyof Paths, PathCheckState> = {
   bindings: { state: 'optional', detail: 'Optional' },
   shaderReplace: { state: 'optional', detail: 'Auto' },
   modsDir: { state: 'optional', detail: 'Optional' },
+  protonPath: { state: 'optional', detail: 'Auto' },
+  winePrefix: { state: 'optional', detail: 'Auto' },
 }
 type NoticeAction = { label: string; action: string; primary?: boolean }
 let notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
@@ -260,6 +265,14 @@ function isNvidiaGpu(): boolean {
   return vendor(hardware) === 'nvidia'
 }
 
+function isAmdGpu(): boolean {
+  return Boolean(hardware?.gpu && /amd|radeon|rx\s?\d|gfx1[012]/i.test(hardware.gpu))
+}
+
+function isRdna4Gpu(): boolean {
+  return Boolean(hardware?.gpu && /(rx\s*90[67]0|gfx12|rdna\s*4)/i.test(hardware.gpu))
+}
+
 function isIntelGpu(): boolean {
   return vendor(hardware) === 'intel'
 }
@@ -272,14 +285,46 @@ function selectedRuntimes() {
   })
 }
 
+function isLinuxHost(): boolean {
+  return (
+    hardware?.platform === 'linux' ||
+    Boolean(hardware?.os && /linux|cachyos|arch|ubuntu|fedora|steamos|bazzite|nobara/i.test(hardware.os))
+  )
+}
+
+function pathSep(): string {
+  return isLinuxHost() ? '/' : '\\'
+}
+
+const NVIDIA_ONLY_FIELDS = new Set([
+  'dlssPreset',
+  'ray_reconstruction',
+  'dlssInt8',
+  'upscaler_sharpener',
+  'useMfgUnlocker',
+  'reflex',
+  'mfgUnlocker',
+])
+
+function upscalerOptions(): SegmentedOption[] {
+  if (isAmdGpu()) {
+    return segmentedTitleControls.upscaler.filter(o => o.value !== 'dlss')
+  }
+  return segmentedTitleControls.upscaler
+}
+
+function frameGeneratorOptions(): SegmentedOption[] {
+  if (isAmdGpu()) {
+    return segmentedTitleControls.frame_generator.filter(o => o.value !== 'dlss')
+  }
+  return segmentedTitleControls.frame_generator
+}
+
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
-  const xessNonIntel = gen === 'xess' && !isIntelGpu()
   const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
-    ? 'FSR Frame Generation supports 2× only.'
-    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
+  if (!fsrOnly2x) return segmentedTitleControls.frame_generation
+  const reason = 'FSR Frame Generation supports 2× only.'
   return segmentedTitleControls.frame_generation.map(opt =>
     opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
   )
@@ -493,6 +538,15 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
   }
 
   if (isPagefileOom) {
+    if (isLinuxHost()) {
+      return {
+        text: `Out of virtual memory (os error 1455 / OOM): Increase Linux swap/zram or vm.max_map_count and close heavy background apps.`,
+        actions: [
+          { label: 'Open PC Setup', action: 'notice-open-setup' },
+          { label: 'Open Logs Folder', action: 'open-logs' },
+        ],
+      }
+    }
     const pf = setupChecks.find(c => c.id === 'pagefile')
     if (pf?.fix) {
       return {
@@ -675,8 +729,8 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
 
-  // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
+  // Clamp 3x/4x down to 2x when switching to FSR (2x-only).
+  if (key === 'frame_generator' && nextValue === 'fsr') {
     const fg = settingValue('frame_generation')
     if (fg === '3x' || fg === '4x') {
       values.frame_generation = '2x'
@@ -746,10 +800,14 @@ function getTopbarSubtitle(): string {
   switch (tab) {
     case 'Play':
       return ready
-        ? t('Changes save automatically')
+        ? isLinuxHost()
+          ? `VODKA v${boot?.appVersion ?? ''} · Linux / AMD · ${t('Changes save automatically')}`
+          : t('Changes save automatically')
         : t('Select the game folder and vodka.exe.')
     case 'Setup':
-      return t('Check your PC for common problems.')
+      return isLinuxHost()
+        ? 'Checks your Linux / RADV / Proton / FSR setup for crashes and performance issues.'
+        : t('Check your PC for common problems.')
     case 'Settings':
       return t('Saves automatically. Restart the game to apply changes.')
     case 'Mods':
@@ -1243,6 +1301,77 @@ function renderMfgBannerOnPlay(): string {
     </div>`
 }
 
+function renderFsrBannerOnPlay(): string {
+  if (!isAmdGpu() || !runtimesChecked) return ''
+  const fsrPkg = packages.find(pkg => pkg.id === 'fsr')
+  const fsrReady = Boolean(fsrPkg && fsrPkg.status !== 'Missing')
+  const upVal = settingValue('upscaler')
+  const fgVal = settingValue('frame_generation')
+  const fgActive = fgVal !== 'default' && fgVal !== 'off'
+  const usingFsr = (upVal === 'fsr' || upVal === 'default') && fgActive
+  const unavailable = !config.paths.larpExe
+  const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
+
+  if (fsrReady) {
+    const fsr4 = config.launch.fsr4Upgrade
+    const rdna4 = isRdna4Gpu()
+    const titleLabel = rdna4 ? 'AMD FidelityFX FSR 4 + RADV' : 'AMD FidelityFX FSR + RADV'
+    return `
+      <div class="mfg-inline-bar">
+        <div class="mfg-inline-info">
+          <span class="dot ${fsr4 || (!rdna4 && usingFsr) ? 'ok' : 'hollow'}"></span>
+          <span>
+            <strong>${titleLabel}</strong>
+            <span class="mfg-inline-sub">${
+              isLinuxHost()
+                ? fsr4
+                  ? usingFsr
+                    ? 'PROTON_FSR4_UPGRADE active · FSR 4 + 2× Frame Gen ready'
+                    : 'PROTON_FSR4_UPGRADE enabled · RDNA 4 native Wave32 & FSR 4 ready'
+                  : rdna4
+                    ? 'FSR 3.1 active (toggle right to enable PROTON_FSR4_UPGRADE)'
+                    : usingFsr
+                      ? 'FSR 3.1 Quality + 2× Frame Gen ready (RDNA 2/3 native)'
+                      : 'Verified FSR 3.1 + 2× Frame Gen ready (toggle right for optional FSR 4)'
+                : 'Verified AMD FidelityFX DLLs ready'
+            }</span>
+          </span>
+        </div>
+        <div class="mfg-inline-actions">
+          ${
+            !usingFsr
+              ? `<button type="button" class="btn sm" data-action="apply-best-preset">${rdna4 ? 'Enable FSR 4 + 2× FG' : 'Enable FSR + 2× FG'}</button>`
+              : ''
+          }
+          ${
+            isLinuxHost()
+              ? `<label class="switch" title="Toggle PROTON_FSR4_UPGRADE=1 (RDNA 4 native)">
+                  <input type="checkbox" data-option="fsr4Upgrade"${fsr4 ? ' checked' : ''}>
+                  <span class="switch-track"></span>
+                </label>`
+              : ''
+          }
+        </div>
+      </div>`
+  }
+
+  return `
+    <div class="mfg-inline-bar is-missing">
+      <div class="mfg-inline-info">
+        <span class="dot warn"></span>
+        <span>
+          <strong>AMD FidelityFX FSR Runtime</strong>
+          <span class="mfg-inline-sub">Install verified AMD FidelityFX DX12 DLLs for FSR upscaling and 2× Frame Generation.</span>
+        </span>
+      </div>
+      <div class="mfg-inline-actions">
+        <button type="button" class="btn sm primary" data-runtime="fsr" data-unavailable="${unavailable}"${disabled ? ' disabled' : ''}>
+          ${icons.download}<span>Install FSR</span>
+        </button>
+      </div>
+    </div>`
+}
+
 function renderXessBannerOnPlay(): string {
   if (!runtimesChecked) return ''
   const up = settingValue('upscaler')
@@ -1303,18 +1432,18 @@ function renderQuickGraphicsInner(): string {
         displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'
           ? t('DLAA is unavailable with these settings. Using Quality.')
           : t('Boosts FPS by rendering fewer pixels.'),
-        renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
+        renderSegmentedHtml('setting', 'upscaler', up, upscalerOptions()) +
           renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
       )}
       ${row(
         t('Frame generation'),
-        !fgOff && gen === 'xess' && !isIntelGpu()
-          ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
-          : !fgOff && gen === 'fsr'
+        !fgOff && gen === 'xess'
+          ? t('Intel XeSS inserts 1–3 generated frames (2×–4×) via XeFG.')
+          : !fgOff && (gen === 'fsr' || (gen === 'default' && isAmdGpu()))
             ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
             : t('Adds extra frames for smoother motion.'),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
-          renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
+          renderSegmentedHtml('setting', 'frame_generator', gen, frameGeneratorOptions(), fgOff),
       )}
       ${row(
         t('FPS cap'),
@@ -1322,6 +1451,7 @@ function renderQuickGraphicsInner(): string {
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
     </div>
+    ${renderFsrBannerOnPlay()}
     ${renderXessBannerOnPlay()}
     ${renderMfgBannerOnPlay()}`
 }
@@ -1465,7 +1595,14 @@ function renderTitleSettingRow(def: Definition): string {
   } else if (!isRes && titleSwitchOff[def.key]) {
     controlHtml = renderSwitch('title-switch', def.key, def.label, current === 'on', dim.disabled)
   } else if (!isRes && segmentedTitleControls[def.key]) {
-    const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
+    const segOptions =
+      def.key === 'frame_generation'
+        ? frameGenerationOptions()
+        : def.key === 'upscaler'
+          ? upscalerOptions()
+          : def.key === 'frame_generator'
+            ? frameGeneratorOptions()
+            : segmentedTitleControls[def.key]
     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
   } else if (!isRes && isBinarySwitchDef(def)) {
     controlHtml = renderSegmentedHtml('setting', def.key, current, automaticSwitchOptions, dim.disabled)
@@ -1595,6 +1732,11 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       </div>`
   } else if (field.control === 'toggle') {
     controlHtml = extraAction + renderSwitch('option', field.key, field.label, Boolean(val), dim.disabled)
+  } else if (field.control === 'text') {
+    cellClass += ' wide'
+    controlHtml = `
+      <input id="${id}" class="input" type="text" data-option="${esc(field.key)}" spellcheck="false"
+        value="${esc(val ?? '')}" placeholder="${esc(field.placeholder ?? '')}"${dim.disabled ? ' disabled' : ''}>`
   } else {
     cellClass += ' num-cell'
     controlHtml = `
@@ -1684,12 +1826,23 @@ function renderUpscalingCallout(): string {
   const stack = dlssFgStackState()
 
   if (!nvidia) {
+    const rdna4 = isRdna4Gpu()
+    const heading = isAmdGpu() && isLinuxHost()
+      ? rdna4
+        ? 'Recommended Setup (AMD RDNA 4 / RADV):'
+        : 'Recommended Setup (AMD RDNA / RADV):'
+      : 'Recommended Setup:'
+    const body = isAmdGpu() && isLinuxHost()
+      ? rdna4
+        ? 'Enable <strong>FSR Quality</strong> (upgraded to native FP8 <strong>FSR 4</strong> via GE-Proton) and <strong>FSR 2× Frame Generation</strong> for full Series X texture quality at 60+ FPS.'
+        : 'Enable <strong>FSR 3.1 Quality</strong> and <strong>FSR 2× Frame Generation</strong> for smooth 60+ FPS on RDNA 2 / RDNA 3 GPUs.'
+      : 'Enable <strong>FSR Quality</strong> and <strong>FSR 2× Frame Generation</strong> for smooth 60+ FPS on AMD and Intel GPUs.'
     return `
       <div class="callout" role="note">
         <div class="callout-body">
-          <span class="callout-icon">${icons.info}</span>
+          <span class="callout-icon">${icons.spark}</span>
           <p class="callout-text">
-            ${vendor(hardware) === 'amd' ? tx('Use FSR on Radeon. DLSS requires an NVIDIA RTX card.') : tx('Try FSR Quality with 2× frame generation on AMD or Intel.')}
+            <strong>${heading}</strong> ${body}
           </p>
         </div>
         <div class="callout-actions">
@@ -1720,11 +1873,13 @@ function renderUpscalingCallout(): string {
 
 function renderDlssRuntimeCallouts(): string {
   if (!runtimesChecked) return ''
-  const dlssAvailable = !getFieldDimState('dlssInt8').disabled
+  const dlssAvailable = isNvidiaGpu() && !getFieldDimState('dlssInt8').disabled
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
+  const wantsFsr = isAmdGpu() && (settingValue('upscaler') === 'fsr' || settingValue('upscaler') === 'default' || (fgActive && settingValue('frame_generator') !== 'xess'))
   const features = [
+    { enabled: wantsFsr, id: 'fsr', label: 'AMD FidelityFX FSR 4' },
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: t('DLSS Ray Reconstruction') },
     { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: t('DLSS INT8 Accelerator') },
@@ -2325,10 +2480,13 @@ function drawSettingsTabContent(): void {
   }
 
   if (settingsTab === 'upscaling') {
+    const visibleFields = isNvidiaGpu()
+      ? upscalingTabFields
+      : upscalingTabFields.filter(key => !NVIDIA_ONLY_FIELDS.has(key))
     replaceContent(host, `
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
-      <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`)
+      <div class="flat-rows">${visibleFields.map(renderFieldByKey).join('')}</div>`)
     return
   }
 
@@ -2341,6 +2499,44 @@ function drawSettingsTabContent(): void {
   }
 
   if (settingsTab === 'game') {
+    const protonSelectorHtml = isLinuxHost()
+      ? `
+      <div class="adv-section">
+        <h3 class="adv-section-title">Linux · Proton &amp; RADV</h3>
+        <div class="flat-rows">
+          ${
+            protons.length
+              ? `<div class="setting-row">
+                  <div class="setting-info">
+                    <div class="setting-label-row">
+                      <label class="setting-label" for="proton-select">Detected Proton</label>
+                    </div>
+                    <p class="setting-desc">Pick an installed Proton tool (GE-Proton11-16+ recommended for FSR 4 &amp; RADV).</p>
+                  </div>
+                  <div class="setting-control-cell wide">
+                    <div class="select-wrap">
+                      <select id="proton-select" class="select-native" data-path="protonPath">
+                        ${protons
+                          .map(
+                            p =>
+                              `<option value="${esc(p.path)}"${config.paths.protonPath === p.path ? ' selected' : ''}>${esc(
+                                p.name + (p.fsr4Capable ? ' · FSR 4' : '') + (p.recommended ? ' (Recommended)' : ''),
+                              )}</option>`,
+                          )
+                          .join('')}
+                      </select>
+                      <span class="select-chevron">${icons.chevron}</span>
+                    </div>
+                  </div>
+                </div>`
+              : ''
+          }
+          ${renderPathSettingRow('protonPath')}
+          ${renderPathSettingRow('winePrefix')}
+          ${linuxLaunchFields.map(renderFieldByKey).join('')}
+        </div>
+      </div>`
+      : ''
     replaceContent(host, `
       ${renderAppearanceSection()}
       <div class="flat-rows">
@@ -2357,8 +2553,9 @@ function drawSettingsTabContent(): void {
         </div>
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
+      ${protonSelectorHtml}
       <div class="adv-section">
-        <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
+        <h3 class="adv-section-title">${isLinuxHost() ? 'Game &amp; Cache Paths' : 'Paths &amp; Driver Profile'}</h3>
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
           <div class="setting-row">
@@ -2372,11 +2569,9 @@ function drawSettingsTabContent(): void {
               </button>
             </div>
           </div>
-          ${isNvidiaGpu() ? `<div class="setting-row">
+          ${isNvidiaGpu() && !isLinuxHost() ? `<div class="setting-row">
             <div class="setting-info">
-              <div class="setting-label-row">
-                <span class="setting-label">${tx('NVIDIA Driver Shader Profile')}</span>
-              </div>
+              <span class="setting-label">${tx('NVIDIA Driver Shader Profile')}</span>
               <p class="setting-desc">${tx('Changes NVIDIA driver settings. May ask for administrator approval.')}</p>
             </div>
             <div class="setting-control-cell">
@@ -2414,8 +2609,11 @@ function drawSettingsTabContent(): void {
       .join('')
 
   const engineHtml = filterKeys(advancedEngineFields, 'Engine & Performance Tuning', 'engine performance tuning')
+  const visibleOverrides = isNvidiaGpu()
+    ? advancedOverrideFields
+    : advancedOverrideFields.filter(key => !NVIDIA_ONLY_FIELDS.has(key))
   const overridesHtml =
-    filterKeys(advancedOverrideFields, 'Overrides & Entitlements', 'overrides entitlements mfg unlocker') +
+    filterKeys(visibleOverrides, 'Overrides & Entitlements', 'overrides entitlements mfg unlocker') +
     (matches('shader replacements folder override', 'shaderReplace', t('Shader Replacements Folder')) ? renderPathSettingRow('shaderReplace') : '')
 
   const advancedDefs = [...definitions.values()].filter(def => def.advanced)
@@ -2544,7 +2742,7 @@ function refreshSettingsViewPreservingFocus(): void {
 function runtimeFolderFor(pkg: Package): string {
   const root = larpRootDir()
   if (!root) return ''
-  return pkg.folder ? `${root}\\${pkg.folder}` : root
+  return pkg.folder ? `${root}${pathSep()}${pkg.folder}` : root
 }
 
 function renderRuntimeBadgeHtml(status: string): string {
@@ -2566,7 +2764,7 @@ function renderRuntimes(): string {
           const status = isDownloading ? 'Downloading' : pkg.status
           const installLabel = pkg.status === 'Installed' ? t('Repair') : t('Install')
           const highlight = runtimeHighlights[pkg.id]
-          const folderDisp = pkg.folder ? `${pkg.folder}\\` : '.\\'
+          const folderDisp = pkg.folder ? `${pkg.folder}${pathSep()}` : `.${pathSep()}`
           const dotCls =
             status === 'Verified'
               ? 'ok'
@@ -3037,7 +3235,7 @@ function wireConsoleScroll(): void {
  * ============================================================================ */
 
 async function refreshReady(): Promise<void> {
-  const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'shaderReplace']
+  const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'shaderReplace', 'protonPath', 'winePrefix']
   const snapshot = allKeys.map(k => config.paths[k])
 
   const results = await Promise.allSettled(
@@ -3053,7 +3251,10 @@ async function refreshReady(): Promise<void> {
     const res = results[i]
     if (res.status === 'fulfilled') {
       if (field.optional && !raw) {
-        pathStates[key] = { state: 'optional', detail: key === 'shaderReplace' ? 'Auto' : 'Optional' }
+        pathStates[key] = {
+          state: 'optional',
+          detail: key === 'shaderReplace' || key === 'protonPath' || key === 'winePrefix' ? 'Auto' : 'Optional',
+        }
       } else {
         pathStates[key] = { state: 'ok', detail: field.optional ? 'Active' : 'Ready' }
       }
@@ -3412,7 +3613,7 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
   const root = larpRootDir()
   if (!root) return
   const pkg = packages.find(p => p.id === pkgId)
-  const targetDir = pkg && pkg.status !== 'Missing' && pkg.folder ? `${root}\\${pkg.folder}` : root
+  const targetDir = pkg && pkg.status !== 'Missing' && pkg.folder ? `${root}${pathSep()}${pkg.folder}` : root
   try {
     await open({
       title: pkg ? `${t(pkg.title)} — ${targetDir}` : t('Runtime Directory — {0}', root),
@@ -3483,6 +3684,10 @@ function applyBestPreset(): void {
     values.reflex = 'on'
     void flushSettingWrites(t('DLSS Quality + DLSS FG 2× + Reflex'))
   } else {
+    if (isLinuxHost() && isRdna4Gpu() && !config.launch.fsr4Upgrade) {
+      config.launch.fsr4Upgrade = true
+      void saveConfig('FSR 4 Upgrade: On').catch(() => undefined)
+    }
     pendingSettingWrites.upscaler = 'fsr'
     pendingSettingWrites.upscaler_mode = 'quality'
     pendingSettingWrites.frame_generation = '2x'
@@ -3674,7 +3879,13 @@ async function applyAllSetupFixes(): Promise<void> {
     return
   }
   const reboot = fixable.some(c => c.reboot)
-  setNotice(reboot ? t('Recommended fixes applied. Restart Windows so the pagefile / GPU scheduling changes take effect.') : t('Recommended fixes applied.'))
+  setNotice(
+    reboot
+      ? isLinuxHost()
+        ? 'Recommended fixes applied. Restart your session if required.'
+        : t('Recommended fixes applied. Restart Windows so the pagefile / GPU scheduling changes take effect.')
+      : t('Recommended fixes applied.'),
+  )
 }
 
 function renderSetupRow(check: SetupCheck): string {
@@ -4956,9 +5167,13 @@ async function main(): Promise<void> {
   // Keep the Play checklist visible while recommendations load in the background.
   void refreshSetup()
 
-  void invoke<Hardware>('hardware_info')
-    .then(result => {
+  void Promise.all([
+    invoke<Hardware>('hardware_info'),
+    invoke<ProtonInstall[]>('list_protons').catch(() => [] as ProtonInstall[]),
+  ])
+    .then(([result, detectedProtons]) => {
       hardware = result
+      protons = detectedProtons
       if (tab === 'Play') {
         updateFactsBar()
         updateQuickGraphics()
@@ -4967,7 +5182,7 @@ async function main(): Promise<void> {
       } else if (tab === 'Runtimes') renderPane()
       updateChrome()
       const meta = el('topbar-meta')
-      if (meta && tab === 'Play') meta.textContent = getTopbarSubtitle()
+      if (meta) meta.textContent = getTopbarSubtitle()
     })
     .catch(error => setNotice(error, true))
 }
