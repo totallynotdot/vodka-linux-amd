@@ -344,6 +344,39 @@ pub struct Capacities {
     pub backbuffer_budget: [(usize, u8, u32); 2],
 }
 
+/// The title's range allocator with 16-bit node indices (its node array
+/// `[+0x908F020]`, 20-byte nodes on two doubly linked lists between a head
+/// and a tail sentinel; each slot's 48-byte record at `[+0x908EFF0]` names
+/// a node for each of its two ranges), and the race that breaks its lists.
+///
+/// Holding the lock across the whole of `slot_ensure` keeps two workers
+/// from both allocating a slot's live node (larp-zen3 / VIctory-xmem #466).
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    pub slot_ensure: Function,
+    pub lock: usize,
+    pub lock_fn: usize,
+    pub unlock_fn: usize,
+    pub head: usize,
+    pub is_free_node_head: usize,
+}
+
+/// The frame task graph's pool of parallel-for batch contexts
+/// (`apps/larp` `jobpool.rs`, from Lumice/warp-linux): scales the pool at boot
+/// so heavy frames do not exhaust batch contexts and hit `int3` at title+0x8F67E7.
+#[derive(Debug, Clone, Copy)]
+pub struct JobPool {
+    pub size_lookup: CallSite,
+    pub lookup: usize,
+    pub hash: u32,
+    pub default: u32,
+    pub pool: usize,
+    pub element_size_at: usize,
+    pub count_at: usize,
+    pub in_use_at: usize,
+    pub element_size: u32,
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -1156,6 +1189,8 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    pub range_allocator: Option<RangeAllocator>,
+    pub job_pool: Option<JobPool>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1609,6 +1644,27 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+    }),
+    range_allocator: Some(RangeAllocator {
+        // push rsi; push rdi; push rbp; push rbx; sub rsp, 28h.
+        slot_ensure: Function { rva: 0xBC_0380, entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        lock: 0x76B_8E70,
+        lock_fn: 0x4B40,
+        unlock_fn: 0x4D9_DAB0,
+        head: 0x908_F030,
+        is_free_node_head: 0xAD_52DB,
+    }),
+    job_pool: Some(JobPool {
+        // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
+        size_lookup: CallSite { rva: 0x5AD_A160, bytes: [0xE8, 0xDB, 0x4D, 0x5F, 0xFF] },
+        lookup: 0x50C_EF40,
+        hash: 0x2B86_8553,
+        default: 1,
+        pool: 0x99A_AD38,
+        element_size_at: 0x8,
+        count_at: 0xC,
+        in_use_at: 0x10,
+        element_size: 0x9660,
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {

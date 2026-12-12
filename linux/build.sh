@@ -58,7 +58,8 @@ fi
 
 export DXC="$DXC_BIN"
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$TOOLCHAIN_DEFAULT}"
-export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=x86-64-v3}"
+export TARGET_CPU="${TARGET_CPU:-znver3}"
+export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=$TARGET_CPU}"
 
 if ! rustup target list --installed --toolchain "$RUSTUP_TOOLCHAIN" 2>/dev/null | grep -qx 'x86_64-pc-windows-msvc'; then
   printf 'error: Rust %s target x86_64-pc-windows-msvc is not installed.\n' "$RUSTUP_TOOLCHAIN" >&2
