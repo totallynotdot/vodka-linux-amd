@@ -1,8 +1,8 @@
-# VODKA (Linux + AMD Radeon Edition)
+# VODKA (Linux + AMD Radeon & Zen 3 Edition)
 
-> **Linux + AMD Radeon (RDNA 2/3/4 · Mesa RADV · GE-Proton) Fork** — Synced with upstream **[skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.5.5**. Includes a native Linux GTK3/WebKit2GTK launcher, FSR 4.1.1 + FSR 2× Frame Gen, RDNA 4 / RX 9070 XT tuning, and the RADV open-mouth / facial animation fix (`0aa7934094794dbf` + `LARP_COHERENT_VIEWS=1` + partial-wave FP16 `half_sum`).
+> **Linux + AMD Radeon (RDNA 2/3/4 · Mesa RADV · GE-Proton · Zen 3) Fork** — Fork of **[Mhyster/vodka-linux-amd](https://github.com/Mhyster/vodka-linux-amd)** synced with upstream **[skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.6.1**. Includes a native Linux GTK3/WebKit2GTK launcher, FSR 4.1.1 + FSR 2× Frame Gen, **XeFG 3×/4× Multi-Frame Generation unlock (`LARP_XEFG_UNLOCK_MFG`)**, **Zen 3 (`znver3`) CPU/AVX2/stability patches**, and the RADV open-mouth / facial animation fix (`0aa7934094794dbf` + `LARP_COHERENT_VIEWS=1` + partial-wave FP16 `half_sum`).
 >
-> **See [`README-LINUX-AMD.md`](README-LINUX-AMD.md)** for Linux + AMD installation and quick-start instructions.
+> **See [`README-LINUX-AMD.md`](README-LINUX-AMD.md)** for Linux + AMD & Zen 3 installation and quick-start instructions.
 
 ---
 
