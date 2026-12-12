@@ -1,0 +1,79 @@
+name: Fork checks
+on:
+  pull_request:
+    branches: [main, zen3]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fork-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  automation:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s scripts/tests -p 'test_sync_upstream.py' -v
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+      - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 .github/workflows/sync-upstream.yml .github/workflows/fork-checks.yml
+  windows-runtime:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --lib -p larp-gpu -p larp-shader -p larp-hle -p larp-game
+      - run: cargo test --locked -p larp
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install native and cross-build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          npm install --global pnpm@11.21.0
+          cargo install cargo-xwin --locked --version 0.24.2
+      - name: Install DXC
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dxc"
+          gh release download v1.8.2505.1 --repo microsoft/DirectXShaderCompiler --pattern 'linux_dxc_*.tar.gz' --dir "$RUNNER_TEMP/dxc"
+          tar -xzf "$RUNNER_TEMP"/dxc/linux_dxc_*.tar.gz -C "$RUNNER_TEMP/dxc"
+          echo "$RUNNER_TEMP/dxc/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/dxc/lib" >> "$GITHUB_ENV"
+      - name: Portable library tests
+        run: cargo test --locked --lib -p larp-core -p larp-shader
+      - name: Launcher frontend
+        working-directory: launcher
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run --if-present test
+          pnpm run build
+      - name: Native Linux launcher tests
+        run: cargo test --locked --manifest-path launcher/src-tauri/Cargo.toml
+      - name: Cross-build runtime with this branch's CPU defaults
+        run: bash linux/build.sh -- --locked
+  fork-checks:
+    if: always()
+    needs: [automation, windows-runtime, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every validation job to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 -c 'import json, os; results=json.loads(os.environ["RESULTS"]); assert all(j["result"] == "success" for j in results.values()), results'
