@@ -1,6 +1,30 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  // Explicit English fallbacks for fork-specific Linux/AMD and XeFG messages.
+  "AMD FSR 4 / 3.1 + FG": "AMD FSR 4 / 3.1 + FG",
+  "Intel XeSS inserts 1–3 generated frames (2×–4×) via XeFG.": "Intel XeSS inserts 1–3 generated frames (2×–4×) via XeFG.",
+  "AMD FidelityFX FSR 4": "AMD FidelityFX FSR 4",
+  "Proton Compatibility Tool": "Proton Compatibility Tool",
+  "Proton": "Proton",
+  "GE-Proton11-16+ folder containing the proton script (auto-detected if blank)": "GE-Proton11-16+ folder containing the proton script (auto-detected if blank)",
+  "Proton Wine Prefix": "Proton Wine Prefix",
+  "Prefix": "Prefix",
+  "Wine prefix directory for umu-run / Proton (auto-detected if blank)": "Wine prefix directory for umu-run / Proton (auto-detected if blank)",
+  "Runs compute workloads on a dedicated D3D12 compute queue. Defaults Off on AMD / Linux RADV to avoid DCC/HTILE transition hazards; opt in only for testing.": "Runs compute workloads on a dedicated D3D12 compute queue. Defaults Off on AMD / Linux RADV to avoid DCC/HTILE transition hazards; opt in only for testing.",
+  "Proton FSR 4 Upgrade (RDNA 4)": "Proton FSR 4 Upgrade (RDNA 4)",
+  "Sets PROTON_FSR4_UPGRADE=1 so GE-Proton automatically upgrades FSR 3.1 to native FP8 FSR 4 on Radeon RX 9000-series GPUs.": "Sets PROTON_FSR4_UPGRADE=1 so GE-Proton automatically upgrades FSR 3.1 to native FP8 FSR 4 on Radeon RX 9000-series GPUs.",
+  "RADV Transfer Queue (SDMA)": "RADV Transfer Queue (SDMA)",
+  "Sets RADV_EXPERIMENTAL=transfer_queue for dedicated SDMA async texture/geometry copies on Mesa RADV.": "Sets RADV_EXPERIMENTAL=transfer_queue for dedicated SDMA async texture/geometry copies on Mesa RADV.",
+  "Dedicated Raw Mouse Input Thread": "Dedicated Raw Mouse Input Thread",
+  "Keep Off under Linux Wayland/XWayland to prevent dropped raw mouse input events (LARP_MOUSE_RAW_THREAD=0).": "Keep Off under Linux Wayland/XWayland to prevent dropped raw mouse input events (LARP_MOUSE_RAW_THREAD=0).",
+  "VKD3D Device Filter": "VKD3D Device Filter",
+  "Pins vkd3d-proton to your discrete GPU (VKD3D_FILTER_DEVICE_NAME) so integrated graphics are skipped.": "Pins vkd3d-proton to your discrete GPU (VKD3D_FILTER_DEVICE_NAME) so integrated graphics are skipped.",
+  "Auto (e.g. AMD Radeon RX 9070 XT)": "Auto (e.g. AMD Radeon RX 9070 XT)",
+  "Adds extra frames for smoother motion (FSR 2×; XeSS 2×–4× with XeFG MFG unlock).": "Adds extra frames for smoother motion (FSR 2×; XeSS 2×–4× with XeFG MFG unlock).",
+  "DLSS needs an RTX card. FSR works on most GPUs. XeSS supports 2×–4× with XeFG MFG unlock.": "DLSS needs an RTX card. FSR works on most GPUs. XeSS supports 2×–4× with XeFG MFG unlock.",
+  "FSR 4 / 3.1 upscaling and 2× frame generation (accepts AMD-signed FSR 4.1.1 and FidelityFX SDK 2.4.0 DLLs).": "FSR 4 / 3.1 upscaling and 2× frame generation (accepts AMD-signed FSR 4.1.1 and FidelityFX SDK 2.4.0 DLLs).",
+
   " (may ask for admin rights).": "（可能需要管理員許可權）。",
   " (will be created on edit)": "（修改後將自動建立）",
   " Free up 20+ GB on your Windows drive (or add a pagefile on another SSD) and close browsers/heavy apps.": " 請在 Windows 所在磁碟騰出 20 GB 以上空間（或在另一塊 SSD 上新增頁面檔案），並關閉瀏覽器等佔用較高的程式。",
