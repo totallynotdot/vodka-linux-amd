@@ -2413,6 +2413,21 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
 }
 
 
+/// Printed letters at each US letter key position for on-screen key-cap prompts
+/// (e.g. AZERTY shows Z Q S D instead of W A S D).
+pub fn printed_letters() -> [u8; 26] {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MAPVK_VSC_TO_VK, MapVirtualKeyExW,
+    };
+    // SAFETY: plain queries of the calling thread's layout; no pointers.
+    let layout = unsafe { GetKeyboardLayout(0) };
+    std::array::from_fn(|i| {
+        larp_core::pad::letter_in_layout(b'A' + i as u8, |scan| unsafe {
+            MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout)
+        })
+    })
+}
+
 /// The poll reports Shift, Ctrl and Alt by side only (`0xA0`..=`0xA5`).
 /// Each generic modifier (`0x10`..=`0x12`) matches either physical key.
 fn key_sides(vk: u8) -> [u8; 2] {
@@ -2426,7 +2441,13 @@ fn key_sides(vk: u8) -> [u8; 2] {
 
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
     let sides = key_sides(vk);
-    keys.iter().any(|k| sides.contains(&k.virtual_key))
+    keys.iter().any(|k| {
+        if let Some(&(_, pos_vk)) = larp_core::pad::LETTER_POSITIONS.iter().find(|&&(scan, _)| scan == k.scan_code) {
+            pos_vk == vk
+        } else {
+            sides.contains(&k.virtual_key)
+        }
+    })
 }
 
 /// A sprint click starts this long after the player starts moving (the

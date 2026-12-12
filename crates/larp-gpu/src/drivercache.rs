@@ -27,6 +27,9 @@ fn is_driver_cache(path: &str) -> bool {
 
 /// Called from periodic host maintenance. Scans and trims on its own worker.
 pub(crate) fn start() {
+    if crate::host::on_wine() || !larp_shader::emit::host_nvidia() {
+        return;
+    }
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let Some((every, trim)) = switch() else {

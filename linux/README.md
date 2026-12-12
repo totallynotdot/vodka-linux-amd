@@ -1,5 +1,11 @@
 # VODKA on Linux (experimental)
 
+In this fork’s source checkout, the portable ZIP helpers described below live in
+`linux/portable/`: use `linux/portable/run.sh`, `linux/portable/setup.sh` and
+`linux/portable/build.sh`. Release ZIPs install them at the paths shown below.
+The existing `linux/*.sh` helpers serve the native Linux launcher and retain their
+profile, configuration and AMD defaults; see [README-LINUX-AMD.md](../README-LINUX-AMD.md).
+
 Use the Windows **portable ZIP** with [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) and Proton, or with a configured Wine prefix. The scripts launch the command-line runtime directly. They do not require WebView2 or the Windows installer. Direct3D 12 runs through [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton). Skip the Windows Agility SDK download on Linux.
 
 You need an x86-64-v3 CPU with AVX2, a current 64-bit Vulkan driver, a supported GPU and your own game files. Check `vulkaninfo --summary` for the hardware GPU before troubleshooting VODKA. A software renderer is unsuitable. The community reported gameplay on NVIDIA with GE-Proton 11-17 in [#204](https://github.com/skuza-oss/vodka/pull/204). That report covers an earlier build. Other drivers, GPUs and releases need testing.

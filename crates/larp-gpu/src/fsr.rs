@@ -97,6 +97,48 @@ const REQUIRED: [usize; 3] = [0, 1, 2];
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+const AUTO_EXPOSURE: u32 = 1 << 5;
+
+fn auto_exposure_override() -> Option<bool> {
+    static VAL: OnceLock<Option<bool>> = OnceLock::new();
+    *VAL.get_or_init(|| match std::env::var("LARP_FSR_AUTO_EXPOSURE").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true") => Some(true),
+        Some("0" | "off" | "false") => Some(false),
+        _ => None,
+    })
+}
+
+fn pre_exposure_override() -> Option<f32> {
+    static VAL: OnceLock<Option<f32>> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("LARP_FSR_PRE_EXPOSURE")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    })
+}
+
+fn resolve_fsr_version_override() -> Option<(u64, String)> {
+    let req = std::env::var("LARP_FSR_VERSION").ok()?;
+    let req = req.trim();
+    if req.is_empty() {
+        return None;
+    }
+    let offered = ffx::versions(ffx::CREATE_UPSCALE);
+    let found = offered.into_iter().find(|(_, name)| {
+        let off = name.trim();
+        off.eq_ignore_ascii_case(req)
+            || (off.len() > req.len()
+                && off.get(..req.len()).is_some_and(|p| p.eq_ignore_ascii_case(req))
+                && off.as_bytes().get(req.len()) == Some(&b'.'))
+    });
+    if let Some((id, ref name)) = found {
+        tracing::info!(requested = req, selected = %name, id, "FSR: LARP_FSR_VERSION selected provider");
+    } else {
+        tracing::warn!(requested = req, "FSR: LARP_FSR_VERSION matched no offered upscaler provider");
+    }
+    found
+}
 
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
@@ -233,12 +275,29 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+    let mut override_desc = resolve_fsr_version_override().map(|(id, _)| ffx::OverrideVersion {
+        header: Header::new(ffx::OVERRIDE_VERSION),
+        version: id,
+    });
+    let mut tail: *mut Header = std::ptr::null_mut();
+    if let Some(ov) = override_desc.as_mut() {
+        ov.header.next = tail;
+        tail = &mut ov.header;
+    }
     if version.is_some() {
-        backend.header.next = &mut version_desc.header;
+        version_desc.header.next = tail;
+        tail = &mut version_desc.header;
+    }
+    backend.header.next = tail;
+    let mut flags = title.flags;
+    match auto_exposure_override() {
+        Some(true) => flags |= AUTO_EXPOSURE,
+        Some(false) => flags &= !AUTO_EXPOSURE,
+        None => {}
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: title.flags,
+        flags,
         max_render: title.max_render,
         max_upscale: title.max_upscale,
         message: Some(message as Message),
@@ -379,6 +438,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            if let Some(pe) = pre_exposure_override() {
+                d.pre_exposure = pe;
+            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
