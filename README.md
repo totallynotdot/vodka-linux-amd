@@ -1,6 +1,6 @@
 # VODKA (Linux + AMD Radeon Edition)
 
-> **Linux + AMD Radeon (RDNA 2 / 3 / 4 · Mesa RADV · GE-Proton) Fork** — Synced with upstream **[skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.6.3**. Includes a native Linux GTK3/WebKit2GTK launcher, universal RDNA 2/3/4 defaults (FSR 3.1 on RX 6000/7000, native FP8 FSR 4.1.1 on RX 9000) + FSR 2× Frame Gen, v0.6.x texture-streaming & aiming/zooming micro-stutter fixes, and the RADV open-mouth / facial animation fix (`0aa7934094794dbf` + `LARP_COHERENT_VIEWS=1` + partial-wave FP16 `half_sum`).
+> **Linux + AMD Radeon (RDNA 2 / 3 / 4 · Mesa RADV · GE-Proton) Fork** — Synced with upstream **[skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.7.0**. Includes a native Linux GTK3/WebKit2GTK launcher, universal RDNA 2/3/4 defaults (FSR 3.1 on RX 6000/7000, native FP8 FSR 4.1.1 on RX 9000) + FSR 2× Frame Gen, v0.6.x texture-streaming & aiming/zooming micro-stutter fixes, and the RADV open-mouth / facial animation fix (`0aa7934094794dbf` + `LARP_COHERENT_VIEWS=1` + partial-wave FP16 `half_sum`).
 >
 > **See [`README-LINUX-AMD.md`](README-LINUX-AMD.md)** for Linux + AMD installation and quick-start instructions.
 
