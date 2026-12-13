@@ -20,6 +20,7 @@ struct Member {
     name: &'static str,
     in_archive: &'static str,
     sha256: &'static str,
+    alt_sha256: &'static [&'static str],
 }
 
 impl Member {
@@ -28,7 +29,30 @@ impl Member {
             name,
             in_archive,
             sha256,
+            alt_sha256: &[],
         }
+    }
+
+    const fn with_alts(
+        name: &'static str,
+        in_archive: &'static str,
+        sha256: &'static str,
+        alt_sha256: &'static [&'static str],
+    ) -> Self {
+        Self {
+            name,
+            in_archive,
+            sha256,
+            alt_sha256,
+        }
+    }
+
+    fn matches(&self, actual: &str) -> bool {
+        actual.eq_ignore_ascii_case(self.sha256)
+            || self
+                .alt_sha256
+                .iter()
+                .any(|alt| actual.eq_ignore_ascii_case(alt))
     }
 }
 
@@ -184,27 +208,30 @@ const PACKAGES: &[Package] = &[
     },
     Package {
         id: "fsr",
-        title: "AMD FidelityFX 2.4.0",
-        detail: "FSR upscaling and 2× frame generation.",
+        title: "AMD FidelityFX FSR 4 / 2.4.0",
+        detail: "FSR 4 / 3.1 upscaling and 2× frame generation (accepts AMD-signed FSR 4.1.1 and FidelityFX SDK 2.4.0 DLLs).",
         folder: "fsr",
         source: Source::Files {
             base: "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin",
         },
         members: &[
-            Member::new(
+            Member::with_alts(
                 "amd_fidelityfx_loader_dx12.dll",
                 "",
                 "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb",
+                &["e2d85aa05a9bd9ed8b38935fdf5199372cca6f74c12015143bb6f945ee1608aa"],
             ),
-            Member::new(
+            Member::with_alts(
                 "amd_fidelityfx_upscaler_dx12.dll",
                 "",
                 "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace",
+                &["d0dcccc74a43c44ba435b7a369b456e0970d8a4464e4bd683119b374f2c9fb46"],
             ),
-            Member::new(
+            Member::with_alts(
                 "amd_fidelityfx_framegeneration_dx12.dll",
                 "",
                 "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6",
+                &["02297beedd285e822d3a64f314cf00faf378dcec0edc47ff0c4dd71b3a8c2f18"],
             ),
         ],
     },
@@ -358,6 +385,49 @@ fn verify(actual: &str, expected: &str, file: &str) -> Result<()> {
     Ok(())
 }
 
+fn verify_member(actual: &str, member: &Member) -> Result<()> {
+    ensure!(
+        member.matches(actual),
+        "SHA-256 mismatch for {}. Expected {}, received {actual}",
+        member.name,
+        member.sha256
+    );
+    Ok(())
+}
+
+fn package_applicable(package: &Package) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // Never install Windows D3D12 Agility SDK beside vodka.exe on Linux:
+        // it shadows vkd3d-proton's d3d12core.dll and breaks Proton startup.
+        if package.id == "agility" {
+            return false;
+        }
+        let is_nvidia = crate::hardware::detect_linux_gpus()
+            .first()
+            .is_some_and(|g| g.vendor == 0x10de);
+        if !is_nvidia
+            && matches!(
+                package.id,
+                "dlss" | "dlss-rr" | "dlss-int8" | "streamline" | "mfg"
+            )
+        {
+            return false;
+        }
+    }
+    let _ = package;
+    true
+}
+
+fn local_fsr_sources() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".local/share/vodka/fsr"));
+        dirs.push(home.join(".local/share/larp/fsr"));
+    }
+    dirs
+}
+
 fn status(root: &Path, package: &Package) -> Status {
     let dir = root.join(package.folder);
     let mut missing = Vec::new();
@@ -369,7 +439,7 @@ fn status(root: &Path, package: &Package) -> Status {
         } else if !File::open(file)
             .ok()
             .and_then(|file| hash(file).ok())
-            .is_some_and(|actual| actual.eq_ignore_ascii_case(member.sha256))
+            .is_some_and(|actual| member.matches(&actual))
         {
             mismatched.push(member.name);
         }
@@ -395,6 +465,7 @@ fn status(root: &Path, package: &Package) -> Status {
 pub fn list(root: Option<&Path>) -> Vec<Status> {
     PACKAGES
         .iter()
+        .filter(|package| package_applicable(package))
         .map(|package| {
             if let Some(root) = root {
                 status(root, package)
@@ -501,7 +572,7 @@ fn stage(mut source: impl Read, parent: &Path, member: &Member) -> Result<NamedT
         member.name
     );
     output.seek(SeekFrom::Start(0))?;
-    verify(&hash(&mut output)?, member.sha256, member.name)?;
+    verify_member(&hash(&mut output)?, member)?;
     output.as_file().sync_all()?;
     Ok(output)
 }
@@ -558,6 +629,36 @@ fn install_one(
 ) -> Result<()> {
     let dir = root.join(package.folder);
     fs::create_dir_all(&dir)?;
+    if package.id == "fsr" {
+        // Prefer local verified AMD-signed FSR 4.1.1 / SDK 2.4.0 DLLs when already on disk.
+        let mut local_staged = Vec::new();
+        for member in package.members.iter().filter(|member| {
+            current.missing.contains(&member.name) || current.mismatched.contains(&member.name)
+        }) {
+            if let Some(src) = local_fsr_sources()
+                .into_iter()
+                .map(|d| d.join(member.name))
+                .find(|p| p.is_file())
+                && let Ok(file) = File::open(&src)
+                && let Ok(staged_file) = stage(file, &dir, member)
+            {
+                local_staged.push((member, staged_file));
+            }
+        }
+        if local_staged.len()
+            == package
+                .members
+                .iter()
+                .filter(|m| {
+                    current.missing.contains(&m.name) || current.mismatched.contains(&m.name)
+                })
+                .count()
+            && !local_staged.is_empty()
+        {
+            progress(app, package, "Installing local verified FSR files", 0, None);
+            return commit(&dir, local_staged);
+        }
+    }
     let staged = match package.source {
         Source::Archive { url, pin } => {
             let file = download(
@@ -609,7 +710,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let mut errors = Vec::new();
-    for package in PACKAGES {
+    for package in PACKAGES.iter().filter(|p| package_applicable(p)) {
         let current = status(root, package);
         if current.status == State::Missing
             && let Err(error) = install_one(app, &client, root, package, &current)
@@ -639,7 +740,7 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
         if let Some(member) = package
             .members
             .iter()
-            .find(|member| actual.eq_ignore_ascii_case(member.sha256))
+            .find(|member| member.matches(&actual))
         {
             staged.push((member, stage(source, &dir, member)?));
         } else if let Source::Archive { pin, .. } = package.source {

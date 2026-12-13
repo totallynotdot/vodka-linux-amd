@@ -75,6 +75,11 @@ fn hardware_info() -> hardware::Hardware {
 }
 
 #[tauri::command]
+fn list_protons() -> Vec<config::ProtonInstall> {
+    config::find_proton_installations()
+}
+
+#[tauri::command]
 fn check_path(key: String, path: PathBuf) -> Reply<()> {
     reply(validate_path(&key, &path))
 }
@@ -353,14 +358,27 @@ fn open_link(name: String) -> Reply<()> {
             .find(|(key, _)| *key == name)
             .map(|(_, url)| *url)
             .context("Unknown link")?;
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(url)
-            .spawn()
-            .context("Opening the link in your browser")?;
+        #[cfg(windows)]
+        {
+            #[cfg(windows)]
+    let explorer = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .context("The Windows folder could not be located")?
+                .join("explorer.exe");
+            #[cfg(not(windows))]
+    let explorer = "xdg-open";
+    process::command(explorer)
+                .arg(url)
+                .spawn()
+                .context("Opening the link in your browser")?;
+        }
+        #[cfg(not(windows))]
+        {
+            process::command("xdg-open")
+                .arg(url)
+                .spawn()
+                .context("Opening the link in your browser (xdg-open)")?;
+        }
         Ok(())
     })())
 }
@@ -409,10 +427,13 @@ fn open_mods_folder(config: Config, kind: String) -> Reply<()> {
 }
 
 fn open_directory(path: &Path) -> Result<()> {
+    #[cfg(windows)]
     let explorer = std::env::var_os("WINDIR")
         .map(PathBuf::from)
         .context("The Windows folder could not be located")?
         .join("explorer.exe");
+    #[cfg(not(windows))]
+    let explorer = "xdg-open";
     process::command(explorer)
         .arg(path)
         .spawn()
@@ -495,10 +516,13 @@ fn main() {
             let portable = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_owned))
-                .filter(|dir| portable_directory(dir));
+                .filter(|dir| {
+                    portable_directory(dir)
+                        && !dir.ancestors().any(|a| a.join(".larp-root").is_file())
+                });
             let base = if let Some(dir) = portable {
                 dir
-            } else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
+            } else if cfg!(windows) && use_legacy_directory(legacy, cfg!(debug_assertions)) {
                 legacy.to_owned()
             } else {
                 app.path().app_config_dir()?
@@ -534,6 +558,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             hardware_info,
+            list_protons,
             check_path,
             save_config,
             load_settings,
