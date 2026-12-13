@@ -29,6 +29,12 @@ The initial Zen 3 baseline includes upstream v0.6.3 and the corresponding Linux/
   - `LARP_NATIVE_WAVE32=1` + RDNA native `v_fract_f32` + 4-worker texture event pool + `LARP_LATE_MOST=512`.
   - 1M descriptor view heap cap matching compiled replacement shaders, `LARP_TILES_AFTER_COPIES=1` sparse-tile sync, `LARP_ASYNC_COMPUTE=0` default on AMD/Wine, 64 MiB shader-compiler stacks (`LARP_WORKER_STACK_MB=64`), SEH compiler guard, Wine `MEM_MAPPED` fault filter, `LARP_TITLE_MEMORY=title`, Wayland/XWayland mouse fix (`LARP_MOUSE_RAW_THREAD=0`), and AZERTY positional input support.
 
+## Experimental allocator options
+
+Both `main` and `zen3` include optional `LARP_ALLOCATOR_TRIM=1` and `LARP_ALLOCATOR_SPLIT=1` experiments. **Both are disabled by default and require further testing, especially during movement and traversal.** They target suspected command-buffer memory retention; neither is a confirmed cure for all VRAM growth. See the [allocator options and testing guidance](linux/README.md#experimental-command-allocator-options) for launch commands, tuning variables and current limitations.
+
+The fork's upstream sync opens merge PRs and preserves each destination branch's history; it does not reset branches to upstream or force-push them. These local changes therefore remain through normal merges. Overlapping upstream edits can block a sync PR for conflict resolution, and a clean merge does not guarantee unchanged runtime behavior. Re-test allocator changes after relevant upstream updates; passing CI alone does not validate VRAM retention during gameplay.
+
 ## Requirements (Linux / AMD)
 
 - **GPU**: AMD Radeon RX 6000 / 7000 / 9000 series (RDNA 2 / 3 / 4 with DXR/RT; tested on **RX 9070 XT**).
