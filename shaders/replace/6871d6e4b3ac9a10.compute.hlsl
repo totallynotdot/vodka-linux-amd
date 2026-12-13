@@ -395,13 +395,14 @@ uint2 group_min_max(bool act, uint lo, uint hi)
 struct Sums { float3 s, t; float n; };
 Sums group_sums(bool act, float3 s, float3 t)
 {
-    meet_put(0u, asuint(WaveActiveSum(act ? s.x : 0.0f)));
-    meet_put(1u, asuint(WaveActiveSum(act ? s.y : 0.0f)));
-    meet_put(2u, asuint(WaveActiveSum(act ? s.z : 0.0f)));
-    meet_put(3u, asuint(WaveActiveSum(act ? t.x : 0.0f)));
-    meet_put(4u, asuint(WaveActiveSum(act ? t.y : 0.0f)));
-    meet_put(5u, asuint(WaveActiveSum(act ? t.z : 0.0f)));
-    meet_put(6u, WaveActiveCountBits(act));
+    bool ok = act && all(isfinite(s)) && all(isfinite(t));
+    meet_put(0u, asuint(WaveActiveSum(ok ? s.x : 0.0f)));
+    meet_put(1u, asuint(WaveActiveSum(ok ? s.y : 0.0f)));
+    meet_put(2u, asuint(WaveActiveSum(ok ? s.z : 0.0f)));
+    meet_put(3u, asuint(WaveActiveSum(ok ? t.x : 0.0f)));
+    meet_put(4u, asuint(WaveActiveSum(ok ? t.y : 0.0f)));
+    meet_put(5u, asuint(WaveActiveSum(ok ? t.z : 0.0f)));
+    meet_put(6u, WaveActiveCountBits(ok));
     GroupMemoryBarrierWithGroupSync();
     P float3 rs = float3(asfloat(meet_get(0u, 0u)), asfloat(meet_get(0u, 1u)), asfloat(meet_get(0u, 2u)));
     P float3 rt = float3(asfloat(meet_get(0u, 3u)), asfloat(meet_get(0u, 4u)), asfloat(meet_get(0u, 5u)));
@@ -2605,6 +2606,8 @@ void run_copy(bool inc, uint lx, uint ly)
     }
 }
 
+// [WaveSize(32)]: host waves of 32 lanes on every GPU (AMD RDNA included).
+[WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 {

@@ -223,6 +223,9 @@ fn load() -> Result<Api, String> {
     };
     let xell = open("libxell.dll")?;
     let fg = open("libxess_fg.dll")?;
+    if unlock_mfg_enabled() {
+        unlock_mfg(fg);
+    }
     let find = |m, name: &CStr| -> Result<usize, String> {
         // SAFETY: a loaded module and a terminated name.
         unsafe { GetProcAddress(m, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("no {}", name.to_string_lossy()))
@@ -441,7 +444,7 @@ pub(crate) fn swap_chain(
         tracing::warn!(
             asked = asked(),
             most,
-            "XeSS frame generation: requested {}x, but Intel libxess_fg caps non-Intel GPUs at {}x (3x/4x require Intel Arc); running at {}x",
+            "XeSS frame generation: requested {}x, but libxess_fg capped at {}x (set LARP_XEFG_UNLOCK_MFG=1 with XeSS SDK 3.x for 3x/4x on non-Intel GPUs); running at {}x",
             asked(),
             most,
             actual,
@@ -644,4 +647,242 @@ pub(crate) fn after_present() {
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
     }
+}
+
+/// `LARP_XEFG_UNLOCK_MFG`: unlock 3x/4x Multi-Frame Generation (and double-buffered
+/// output ring) in Intel `libxess_fg.dll` (XeSS SDK 3.x: `1.3.1.68` / `1.3.1.78` /
+/// `1.3.4.95`) on non-Intel GPUs using strict byte-verified in-memory patches
+/// (keeping the stock 2x model so no proprietary shader blobs are needed).
+/// On by default when XeFG is selected; set `=0` / `off` / `false` for stock 2x.
+fn unlock_mfg_enabled() -> bool {
+    match std::env::var("LARP_XEFG_UNLOCK_MFG").ok().as_deref().map(str::trim) {
+        Some("0") | Some("off") | Some("false") => false,
+        _ => true,
+    }
+}
+
+/// Unlocks 3x/4x (`max_interpolated = 3`) in a loaded `libxess_fg.dll` image.
+/// All 5 sites are verified for unique pattern match and committed execute-read
+/// image ownership before a single byte is written; unrecognized DLL versions
+/// are left completely untouched (stock 2x).
+fn unlock_mfg(module: *mut c_void) {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect,
+        VirtualQuery,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    const MAX_GEN: u8 = 3; // 4x (3 interpolated frames; works with stock libxell.dll)
+    const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+
+    let base = module as *const u8;
+    // SAFETY: `module` is a live HMODULE returned by `LoadLibraryExW` whose PE64 headers live at `base`.
+    let exec_sections = unsafe {
+        let dos_magic = std::ptr::read_unaligned(base as *const u16);
+        if dos_magic != 0x5A4D {
+            return;
+        }
+        let e_lfanew = std::ptr::read_unaligned(base.add(0x3C) as *const i32);
+        if !(0x40..=0x1000).contains(&e_lfanew) {
+            return;
+        }
+        let nt = base.add(e_lfanew as usize);
+        let pe_sig = std::ptr::read_unaligned(nt as *const u32);
+        let machine = std::ptr::read_unaligned(nt.add(4) as *const u16);
+        let num_sections = std::ptr::read_unaligned(nt.add(6) as *const u16) as usize;
+        let opt_size = std::ptr::read_unaligned(nt.add(20) as *const u16) as usize;
+        let opt = nt.add(24);
+        let opt_magic = std::ptr::read_unaligned(opt as *const u16);
+        let size_of_image = std::ptr::read_unaligned(opt.add(56) as *const u32) as usize;
+        if pe_sig != 0x0000_4550
+            || machine != 0x8664
+            || opt_magic != 0x020B
+            || num_sections == 0
+            || num_sections > 96
+            || size_of_image < 0x10000
+        {
+            return;
+        }
+        let sec_table = opt.add(opt_size);
+        let mut secs = Vec::new();
+        for i in 0..num_sections {
+            let s = sec_table.add(i * 40);
+            let vsize = std::ptr::read_unaligned(s.add(8) as *const u32) as usize;
+            let vaddr = std::ptr::read_unaligned(s.add(12) as *const u32) as usize;
+            let chars = std::ptr::read_unaligned(s.add(36) as *const u32);
+            if vaddr >= size_of_image || vsize > size_of_image - vaddr {
+                return;
+            }
+            if (chars & IMAGE_SCN_MEM_EXECUTE) != 0 && vsize > 0 {
+                secs.push((vaddr, vsize));
+            }
+        }
+        secs
+    };
+
+    if exec_sections.is_empty() {
+        return;
+    }
+
+    let find_unique = |pat: &[u8]| -> Option<usize> {
+        let mut hit = None;
+        for &(vaddr, vsize) in &exec_sections {
+            if vsize < pat.len() {
+                continue;
+            }
+            // SAFETY: executable section bounds were validated against `size_of_image` of the live module.
+            let slice = unsafe { std::slice::from_raw_parts(base.add(vaddr), vsize) };
+            let mut pos = 0;
+            while pos + pat.len() <= slice.len() {
+                if let Some(rel) = slice[pos..].windows(pat.len()).position(|w| w == pat) {
+                    if hit.is_some() {
+                        return None; // not unique
+                    }
+                    hit = Some(vaddr + pos + rel);
+                    pos += rel + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        hit
+    };
+
+    // Family detection via `fg_keep_2x_model` witness.
+    const KEEP2X_FG78: &[u8] = &[
+        0x80, 0x79, 0x4D, 0x00, 0x74, 0x09, 0x80, 0x79, 0x64, 0x00, 0x74, 0x03, 0xB0, 0x01, 0xC3, 0x32, 0xC0, 0xC3,
+    ];
+    const KEEP2X_FG95: &[u8] = &[
+        0x80, 0x79, 0x6E, 0x00, 0x74, 0x0C, 0x80, 0xB9, 0x84, 0x00, 0x00, 0x00, 0x00, 0x74, 0x03, 0xB0, 0x01, 0xC3,
+        0x32, 0xC0, 0xC3,
+    ];
+    const OVERRIDE_FG78: &[u8] = &[
+        0xC7, 0x87, 0x6C, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xC6, 0x87, 0x68, 0x01, 0x00, 0x00, 0x01,
+    ];
+    const OVERRIDE_FG95: &[u8] = &[
+        0xC7, 0x87, 0x8C, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xC6, 0x87, 0x88, 0x01, 0x00, 0x00, 0x01,
+    ];
+    const CEILING_PAT: &[u8] = &[0x48, 0x8B, 0xF9, 0xBB, 0x03, 0x00, 0x00, 0x00, 0xE8];
+    const REPORTED_MAX_PAT: &[u8] = &[0xB8, 0x01, 0x00, 0x00, 0x00, 0x89, 0x47, 0x20, 0x33, 0xC0];
+    const LIVE_NO_REINIT_PAT: &[u8] = &[0x83, 0xF8, 0x01, 0x74, 0x0F, 0x83, 0xFA, 0x01, 0x74, 0x0A];
+
+    let (family, keep2x_rva, keep2x_bytes, override_pat): (&str, usize, &'static [u8], &[u8]) =
+        if let Some(rva) = find_unique(KEEP2X_FG78) {
+            ("fg78/68", rva, &[0xEB, 0x06], OVERRIDE_FG78)
+        } else if let Some(rva) = find_unique(KEEP2X_FG95) {
+            ("fg95", rva, &[0xEB, 0x09], OVERRIDE_FG95)
+        } else {
+            tracing::info!("XeFG: unrecognized libxess_fg.dll layout; keeping stock 2x limit");
+            return;
+        };
+
+    let (Some(override_rva), Some(ceiling_rva), Some(reported_rva), Some(live_rva)) = (
+        find_unique(override_pat),
+        find_unique(CEILING_PAT),
+        find_unique(REPORTED_MAX_PAT),
+        find_unique(LIVE_NO_REINIT_PAT),
+    ) else {
+        tracing::info!(family, "XeFG: partial pattern match in libxess_fg.dll; keeping stock 2x limit");
+        return;
+    };
+
+    struct Patch {
+        name: &'static str,
+        rva: usize,
+        after: &'static [u8],
+    }
+
+    let patches = [
+        Patch { name: "fg_override_clamp", rva: override_rva + 6, after: &[MAX_GEN] },
+        Patch { name: "fg_default_ceiling", rva: ceiling_rva + 4, after: &[MAX_GEN] },
+        Patch { name: "fg_reported_maximum", rva: reported_rva + 1, after: &[MAX_GEN] },
+        Patch { name: "fg_keep_2x_model", rva: keep2x_rva + 4, after: keep2x_bytes },
+        Patch {
+            name: "fg_live_count_no_reinit",
+            rva: live_rva,
+            after: &[0x83, 0xF8, 0x00, 0x74, 0x0F, 0x83, 0xFA, 0x00, 0x74, 0x0A],
+        },
+    ];
+
+    let check_owned = |rva: usize, len: usize| -> bool {
+        // SAFETY: plain zeroed WIN32 struct.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `base.add(rva)` lies within the live module image.
+        let got = unsafe { VirtualQuery(base.add(rva).cast(), &mut info, std::mem::size_of_val(&info)) };
+        if got != std::mem::size_of_val(&info) {
+            return false;
+        }
+        let addr = base as usize + rva;
+        let region_end = info.BaseAddress as usize + info.RegionSize;
+        info.AllocationBase == module
+            && info.State == MEM_COMMIT
+            && info.Type == MEM_IMAGE
+            && info.Protect == PAGE_EXECUTE_READ
+            && addr + len <= region_end
+    };
+
+    for p in &patches {
+        if !check_owned(p.rva, p.after.len()) {
+            tracing::warn!(site = p.name, "XeFG: page ownership check failed; keeping stock 2x limit");
+            return;
+        }
+    }
+
+    let apply = |rva: usize, after: &[u8]| -> bool {
+        let dst = (base as *mut u8).wrapping_add(rva);
+        let mut prior = 0u32;
+        // SAFETY: page ownership and PAGE_EXECUTE_READ were verified above; restores protection and flushes I-cache.
+        unsafe {
+            if VirtualProtect(dst.cast(), after.len(), PAGE_EXECUTE_READWRITE, &mut prior) == 0 {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(after.as_ptr(), dst, after.len());
+            let flushed = FlushInstructionCache(GetCurrentProcess(), dst.cast(), after.len()) != 0;
+            let mut tmp = 0u32;
+            let restored = VirtualProtect(dst.cast(), after.len(), prior, &mut tmp) != 0;
+            let verified = std::slice::from_raw_parts(dst, after.len()) == after;
+            flushed && restored && verified
+        }
+    };
+
+    for p in &patches {
+        if !apply(p.rva, p.after) {
+            tracing::warn!(site = p.name, "XeFG: patch write/verify failed");
+            return;
+        }
+    }
+
+    // Optional double-buffered generated-output ring (1 -> 2) so XeFG doesn't
+    // stall the GPU waiting for batch k to present before generating batch k+1.
+    const RING_FG78: &[u8] = &[
+        0x49, 0x8D, 0x9F, 0x08, 0x01, 0x00, 0x00, 0x48, 0xC7, 0x43, 0x08, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xCB,
+        0xE8,
+    ];
+    const RING_FG95: &[u8] = &[
+        0x48, 0x8D, 0x8F, 0x10, 0x01, 0x00, 0x00, 0x48, 0xC7, 0x41, 0x08, 0x01, 0x00, 0x00, 0x00, 0xE8,
+    ];
+    let ring_pat = if family == "fg95" { RING_FG95 } else { RING_FG78 };
+    let mut ring_depth = 1u8;
+    if let Some(ring_rva) = find_unique(ring_pat) {
+        let imm_rva = ring_rva + 11;
+        // Verify the call target after the pattern lies in an executable section.
+        // SAFETY: `ring_rva + ring_pat.len() + 4` is within the executable section matched by `find_unique`.
+        let disp = unsafe { std::ptr::read_unaligned(base.add(ring_rva + ring_pat.len()) as *const i32) };
+        let call_target = (ring_rva + ring_pat.len() + 4) as i64 + i64::from(disp);
+        let valid_target = exec_sections
+            .iter()
+            .any(|&(va, vsz)| call_target >= va as i64 && call_target < (va + vsz) as i64);
+        if valid_target && check_owned(imm_rva, 1) && apply(imm_rva, &[2]) {
+            ring_depth = 2;
+        }
+    }
+
+    tracing::info!(
+        family,
+        max_interpolated = MAX_GEN,
+        max_multiplier = MAX_GEN + 1,
+        output_ring = ring_depth,
+        "XeFG: unlocked 3x/4x MFG (LARP_XEFG_UNLOCK_MFG)"
+    );
 }

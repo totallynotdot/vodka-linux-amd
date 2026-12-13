@@ -34,8 +34,8 @@ jobs:
           persist-credentials: false
       - name: Check shell scripts
         run: |
-          for script in linux/*.sh linux/tests/*.sh; do bash -n "$script"; done
-          shellcheck -x linux/*.sh linux/tests/*.sh
+          for script in linux/*.sh linux/portable/*.sh linux/tests/*.sh; do bash -n "$script"; done
+          shellcheck -x linux/portable/*.sh linux/tests/*.sh
       - name: Test launcher and compiler setup without a game or network
         run: bash linux/tests/launcher.sh
       - name: Test paths, decoders and conversion cache on Linux

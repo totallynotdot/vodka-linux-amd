@@ -521,10 +521,14 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
 }
 
 fn raw_thread_enabled() -> bool {
-    !matches!(
-        std::env::var("LARP_MOUSE_RAW_THREAD").ok().as_deref().map(str::trim),
-        Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-    )
+    match std::env::var("LARP_MOUSE_RAW_THREAD").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO") => false,
+        Some("1" | "on" | "ON" | "true" | "TRUE" | "yes" | "YES") => true,
+        // Under Wine/Proton (Wayland/XWayland), RIDEV_INPUTSINK on a hidden
+        // HWND_MESSAGE window can drop or desync raw pointer deltas; fall back
+        // to the foreground game window WM_INPUT pump by default.
+        _ => !larp_gpu::on_wine(),
+    }
 }
 
 unsafe extern "system" fn raw_wndproc(
