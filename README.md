@@ -221,6 +221,8 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | Variable | Effect |
 | --- | --- |
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
+| `LARP_ALLOCATOR_TRIM=1` | Experimental command-allocator trimming and rotation. Off by default; requires further testing during movement and traversal. See [allocator options](linux/README.md#experimental-command-allocator-options). |
+| `LARP_ALLOCATOR_SPLIT=1` | Experimental separate allocator pools for small command lists. Off by default; its benefit over trimming alone is unproven. See [allocator options](linux/README.md#experimental-command-allocator-options). |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |

@@ -24,6 +24,12 @@ Native Linux + AMD Radeon port of [skuza-oss/vodka](https://github.com/skuza-oss
 - **Linux / RADV Stability & Frame Pacing**:
   - `LARP_NATIVE_WAVE32=1`, RDNA native `v_fract_f32`, 4-worker texture event pool with `frame_thread()` scheduling, `LARP_LATE_MOST=512`, `LARP_TILES_AFTER_COPIES=1`, `LARP_ASYNC_COMPUTE=0` default on AMD/Wine, 64 MiB shader-compiler stacks (`LARP_WORKER_STACK_MB=64`), SEH compiler guard, Wine `MEM_MAPPED` fault filter, `LARP_FG_MIDFRAME=1` closed-loop FSR 2× FG pacer, Wayland/XWayland mouse fix (`LARP_MOUSE_RAW_THREAD=0`), and AZERTY positional input.
 
+## Experimental allocator options
+
+Both `main` and `zen3` include optional `LARP_ALLOCATOR_TRIM=1` and `LARP_ALLOCATOR_SPLIT=1` experiments. **Both are disabled by default and require further testing, especially during movement and traversal.** They target suspected command-buffer memory retention; neither is a confirmed cure for all VRAM growth. See the [allocator options and testing guidance](linux/README.md#experimental-command-allocator-options) for launch commands, tuning variables and current limitations.
+
+The fork's upstream sync opens merge PRs and preserves each destination branch's history; it does not reset branches to upstream or force-push them. These local changes therefore remain through normal merges. Overlapping upstream edits can block a sync PR for conflict resolution, and a clean merge does not guarantee unchanged runtime behavior. Re-test allocator changes after relevant upstream updates; passing CI alone does not validate VRAM retention during gameplay.
+
 ## Verified RX 9070 XT Live Benchmark (v0.6.3)
 
 Tested on **AMD Radeon RX 9070 XT (16 GB, Mesa RADV 26.3.2, GE-Proton11-17)** loading mid-game save `SARC0015` (**Series X**, Full textures, **4K `3840×2160`** output from `2560×1440` render via **FSR 4.1.1 Quality + FSR 3.1.6 2× Frame Generation**, `~9,450 draws/frame`, `11.56 GB VRAM`):
