@@ -787,6 +787,7 @@ fn sweep() {
     }
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
+    crate::allocators::trim_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -7705,7 +7706,7 @@ impl Host {
             Some(list) => list,
             None => self.closed_list(kind)?,
         };
-        match crate::submitzones::host(|| crate::allocators::open(kind, &list)) {
+        match crate::submitzones::host(|| crate::allocators::open_small(kind, &list)) {
             Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "submissions: a list sent ahead of one did not open");
@@ -8134,7 +8135,7 @@ impl Host {
             Some(list) => list,
             None => self.closed_list(crate::allocators::COPY)?,
         };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COPY, &list)) {
+        match crate::submitzones::host(|| crate::allocators::open_small(crate::allocators::COPY, &list)) {
             Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "copy queue: no list");
