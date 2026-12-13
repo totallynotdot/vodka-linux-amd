@@ -252,88 +252,8 @@ pub(crate) fn label(text: String) {
 }
 
 /// The pipeline this thread is making ([`label`]).
-fn label_now() -> String {
+pub(super) fn label_now() -> String {
     LABEL.with(|l| l.borrow().clone())
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct SehFault {
-    code: u32,
-    access_kind: u32,
-    address: u64,
-    access_address: u64,
-}
-
-unsafe extern "C" {
-    fn larp_seh_call(
-        f: unsafe extern "C" fn(*mut std::ffi::c_void),
-        ctx: *mut std::ffi::c_void,
-        fault: *mut SehFault,
-    ) -> i32;
-}
-
-/// Whether `Create*PipelineState` calls are wrapped in an MSVC SEH guard
-/// (`LARP_COMPILER_GUARD`: `1`/`on` enables, `0`/`off` disables; default on AMD).
-fn compiler_guard_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = match std::env::var("LARP_COMPILER_GUARD").ok().as_deref().map(str::trim) {
-            Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => {
-                true
-            }
-            Some(v)
-                if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") =>
-            {
-                false
-            }
-            _ => crate::host::host().is_some_and(|h| h.is_amd()),
-        };
-        if on {
-            tracing::info!("pipelines: SEH guard around host Create*PipelineState active (LARP_COMPILER_GUARD)");
-        }
-        on
-    })
-}
-
-fn invoke_create<F>(name: &str, kind: &str, mode: &str, create: F) -> windows::core::Result<ID3D12PipelineState>
-where
-    F: FnOnce() -> windows::core::Result<ID3D12PipelineState>,
-{
-    if !compiler_guard_enabled() {
-        return create();
-    }
-    struct Ctx<F> {
-        func: Option<F>,
-        result: Option<windows::core::Result<ID3D12PipelineState>>,
-    }
-    unsafe extern "C" fn trampoline<F>(raw: *mut std::ffi::c_void)
-    where
-        F: FnOnce() -> windows::core::Result<ID3D12PipelineState>,
-    {
-        // SAFETY: `raw` points to a live `Ctx<F>` on `invoke_create`'s stack.
-        let ctx = unsafe { &mut *raw.cast::<Ctx<F>>() };
-        if let Some(func) = ctx.func.take() {
-            ctx.result = Some(func());
-        }
-    }
-    let mut ctx = Ctx { func: Some(create), result: None };
-    let mut fault = SehFault::default();
-    // SAFETY: `trampoline::<F>` runs synchronously inside `larp_seh_call`'s `__try` block.
-    let ok = unsafe { larp_seh_call(trampoline::<F>, (&raw mut ctx).cast(), &raw mut fault) };
-    if ok != 0 {
-        return ctx.result.unwrap_or_else(|| Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)));
-    }
-    tracing::error!(
-        mode,
-        kind,
-        blob = name,
-        shaders = %label_now(),
-        exception = %format_args!("{:#010x}", fault.code),
-        address = %format_args!("{:#x}", fault.address),
-        "pipelines: driver shader compiler fault caught by SEH guard; skipping pipeline"
-    );
-    Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
 }
 
 /// A creation of this thread, listed in [`CALLS`] until dropped.
@@ -632,6 +552,25 @@ fn read(name: &str) -> Found {
     found
 }
 
+/// The offline preparation hint needs a valid payload, not just a filename.
+/// Never use this as a substitute for driver validation when loading a PSO.
+pub(super) fn valid_payload(name: &str) -> bool {
+    // Check the file in place without building a second, resident PSO.
+    use std::io::Read;
+    let Some(dir) = entries() else { return false };
+    let Ok(mut file) = std::fs::File::open(path_of(dir, name)) else { return false };
+    let mut header = [0u8; HEADER];
+    if file.read_exact(&mut header).is_err() || &header[..8] != TAG {
+        return false;
+    }
+    let len = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    if len == 0 || file.metadata().ok().and_then(|m| m.len().checked_sub(HEADER as u64)) != Some(len) {
+        return false;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(file).is_ok() && hash.count() == len && header[16..] == hash.finalize().as_bytes()[..16]
+}
+
 /// A time measured many times: how many, the total and the longest, in
 /// microseconds.
 struct Timed([AtomicU64; 3]);
@@ -723,20 +662,39 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+/// Both a cached load and a fresh compilation can enter the driver compiler.
+/// Keep the guard inside the attempt so a refused load still takes the usual
+/// fresh path and only a successful creation can replace its blob.
+pub(super) struct Attempt<'a> {
+    name: &'a str,
+    pub(super) cached: Option<&'a [u8]>,
+}
+
+impl Attempt<'_> {
+    /// The descriptor and everything it references must outlive this call.
+    pub(super) unsafe fn create(
+        &self,
+        desc: larp_shader::emit::host::PipelineDesc<'_>,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        let mode = if self.cached.is_some() { "load" } else { "make" };
+        // SAFETY: the caller supplies a live descriptor for this attempt.
+        unsafe { super::host::compiler_guard::create(desc, self.name, mode) }
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
-/// if there is one, else (or if the host refuses it) by `create(None)`,
+/// if there is one, else (or if the host refuses it) by a fresh attempt,
 /// its blob then queued for the writer. Returned once made; queuing waits
 /// only on a pipeline worker while the writers' queue is full ([`queue`]),
 /// at most [`ROOM_PATIENCE`], and never on a title thread.
-pub(crate) fn pipeline(
+pub(super) fn pipeline(
     name: &str,
     kind: &str,
-    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
-    let kind_name = kind;
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
@@ -744,7 +702,7 @@ pub(crate) fn pipeline(
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                invoke_create(name, kind_name, "load", || create(Some(&blob)))
+                create(Attempt { name, cached: Some(&blob) })
             };
             match made {
                 Ok(pso) => {
@@ -796,7 +754,7 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        invoke_create(name, kind_name, "make", || create(None))?
+        create(Attempt { name, cached: None })?
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
@@ -1348,7 +1306,16 @@ mod tests {
             };
             assert_eq!(validated_payload(&bytes), Some(expected));
             assert!(on_disk(name));
+            assert!(valid_payload(name));
+            if name == last {
+                // A stale index entry or a file with the right length is not enough.
+                let mut damaged = bytes;
+                damaged[HEADER] ^= 1;
+                std::fs::write(&path, damaged)?;
+                assert!(!valid_payload(name));
+            }
             std::fs::remove_file(path)?;
+            assert!(!valid_payload(name));
         }
         std::fs::remove_dir(dir.join("00"))?;
         std::fs::remove_dir(dir)?;
