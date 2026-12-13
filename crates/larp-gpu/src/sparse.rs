@@ -50,12 +50,11 @@
 //! every send that maps a chunk of theirs is followed by a signal of a fence of its own on the
 //! graphics queue (`Host::geometry_tiles_sent`), and the copy queue waits for it before the
 //! copies of that submission or any later one (`Host::copies_behind_tiles`): a copy into a
-//! piece runs with the piece's chunks mapped. An unmapping needs no such wait: a chunk is
-//! unmapped only when no piece holds it, and one a piece takes after that is mapped anew, behind
-//! the unmapping on the same queue. A copy queued for a piece released since
-//! may run with its chunk unmapped, and is dropped there: such a buffer is reserved only from
-//! tier 2, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
-//! rounded up past a piece's end may reach a chunk with no memory).
+//! piece runs with the piece's chunks mapped. With resource-wide ordering, also signal for
+//! idle unmaps: a later copy can write another chunk of the same live buffer. Dead buffers
+//! cannot receive new copies. Before unmapping, graphics always waits on copies already
+//! submitted (`Host::tiles_send`). Geometry still needs tier 2 for reads rounded past a
+//! piece's end into an unmapped chunk to give zeros.
 //!
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
 //! structure's record, a range of the positions' pool, what a top level holds or what a heap
@@ -215,6 +214,17 @@ fn tier(device: &ID3D12Device) -> i32 {
         device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
     let mut tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
+    // NVIDIA's driver can exhaust GPU address mappings under vkd3d
+    // (PR #204). Leave Radeon and native Windows on their existing path.
+    let whole = std::env::var("LARP_WINE_NO_SPARSE").map_or_else(
+        |_| crate::host::on_wine() && larp_shader::emit::host_nvidia(),
+        |v| v.trim() != "0",
+    );
+    if whole && tier >= D3D12_TILED_RESOURCES_TIER_1.0 {
+        tracing::info!(tier, "LARP_WINE_NO_SPARSE: using whole buffers");
+        TIER.store(0, Ordering::Relaxed);
+        return 0;
+    }
     // `LARP_RT_WHOLE`: the buffers are made whole whatever the device has, for a frame
     // capture: a replay builds the structures again in buffers it maps itself, and one of a
     // capture with reserved buffers stopped the card in a structure build (NVIDIA Nsight
@@ -457,8 +467,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
-    // Whether any mapping or unmapping is of the pieces' buffers, which the copy queue writes.
-    let mut geometry_any = false;
+    let mut idle_geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -472,7 +481,6 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             k.mapped = true;
             geometry |= e.class == Class::Geometry;
-            geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -493,7 +501,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
-            geometry_any |= e.class == Class::Geometry;
+            idle_geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -504,7 +512,6 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
-            geometry_any |= e.class == Class::Geometry;
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -523,30 +530,19 @@ pub(crate) fn send(host: &crate::host::Host) {
             Ordering::Release,
         );
     }
-    // Order graphics-queue UpdateTileMappings behind in-flight copy-queue writes
-    // to geometry buffers (D3D12 race #1047 / larp-amd #698 RX 9070 XT page fault).
-    if geometry_any && (!unmaps.is_empty() || !maps.is_empty()) && tiles_after_copies() {
-        host.tiles_behind_copies();
-    }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
-    if geometry {
+    if geometry || (idle_geometry && host.tiles_after_copies()) {
         host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
-}
-
-/// Whether geometry tile mappings wait behind copy-queue writes (default ON; `LARP_TILES_AFTER_COPIES=0` disables).
-fn tiles_after_copies() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_TILES_AFTER_COPIES").map_or(true, |v| v.trim() != "0"))
 }
 
 /// A coalesced tile run within one `(resource, heap)` `UpdateTileMappings` batch.
