@@ -68,6 +68,11 @@ pub(super) const PIN_KEYS: [&str; 5] = [
     "frame_generation",
 ];
 impl Options {
+    /// Native fork configurations predating runner pins inherit saved title settings.
+    pub(crate) fn inherited() -> Self {
+        Self { pins: Default::default(), ..Self::default() }
+    }
+
     pub(crate) fn overrides(&self) -> Result<Vec<(&'static str, String)>> {
         self.pins
             .iter()
