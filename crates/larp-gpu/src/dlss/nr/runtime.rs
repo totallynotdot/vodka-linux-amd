@@ -360,6 +360,9 @@ mod tests {
     fn ordinary_local_model_is_pinned_and_still_requires_a_signature() {
         let root = std::env::temp_dir().join(format!("larp-nr-path-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
+        // Windows TEMP may use an 8.3 name or a redirected parent. This fixture
+        // exercises a direct local folder; alias rejection is tested separately.
+        let root = root.canonicalize().unwrap();
         let path = root.join(RUNTIME);
         std::fs::write(&path, b"unsigned model").unwrap();
         let direct = local_copy(&root).unwrap().unwrap();
