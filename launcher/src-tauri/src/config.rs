@@ -203,6 +203,7 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
 #[serde(default)]
 pub struct Config {
     #[cfg(target_os = "linux")]
+    #[serde(default = "crate::platform::Options::inherited")]
     pub(crate) linux: crate::platform::Options,
     pub paths: Paths,
     pub launch: LaunchOptions,

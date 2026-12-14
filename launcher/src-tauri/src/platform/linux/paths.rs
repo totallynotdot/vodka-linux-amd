@@ -354,6 +354,7 @@ mod tests {
         assert_eq!(c.linux.proton, Path::new("/legacy/proton"));
         assert_eq!(c.linux.proton_prefix, Path::new("/legacy/prefix"));
         assert!(c.launch.fsr4_upgrade && !c.launch.radv_transfer_queue);
+        assert!(c.linux.pins.is_empty(), "legacy configurations inherit title graphics settings");
         c.paths.proton_path = "/stale/proton".into();
         c.paths.wine_prefix = "/stale/prefix".into();
         env.populate(&mut c).unwrap();
