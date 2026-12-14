@@ -1,5 +1,13 @@
 # VODKA on Linux (experimental)
 
+<!-- vodka-source-version:start -->
+**Current source on `zen3`: VODKA v0.7.1** — Particle fix, Linux launcher, shader preparation and stability.
+
+Upstream snapshot: [`0585b4086b34`](https://github.com/skuza-oss/vodka/commit/0585b4086b34ce767e0e2e16274ddab240ceba9a). [v0.7.1 changelog](../CHANGELOG.md#071---particle-fix-linux-launcher-shader-preparation-and-stability). The native launcher uses the same version.
+
+This describes the source checkout, not a published binary. Older archive examples and benchmark versions below retain their original versions.
+<!-- vodka-source-version:end -->
+
 In this fork’s source checkout, the portable ZIP helpers described below live in
 `linux/portable/`: use `linux/portable/run.sh`, `linux/portable/setup.sh` and
 `linux/portable/build.sh`. Release ZIPs install them at the paths shown below.
