@@ -10,7 +10,7 @@ import { vendor } from '../src/runtimePlan.ts'
 const src = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu',
-  'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
+  'upscalerOptions', 'frameGeneratorOptions', 'isAmdGpu', 'isLinuxHost', 'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
 ]
 const variables = ['TITLE_CASE', 'hardwarePending']
 const parts = src.statements.filter(node =>
@@ -29,7 +29,7 @@ function launcher(hardware, saved) {
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
     segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
-    vendor, hardware,
+    vendor, hardware, protons: [],
     flushSettingWrites(message) {
       state.flashes.push(message)
       state.batch = { ...state.pendingSettingWrites }
@@ -51,7 +51,10 @@ function detecting(tab, saved) {
   const probe = Promise.withResolvers()
   Object.assign(app, {
     tab, probe, config: { paths: { dataDir: 'A' }, launch: {} }, savingCount: 0,
-    invoke(command) { assert.equal(command, 'hardware_info'); return probe.promise },
+    invoke(command) {
+      if (command === 'list_protons') return Promise.resolve([])
+      assert.equal(command, 'hardware_info'); return probe.promise
+    },
     updateChrome() {}, updateFactsBar() {}, el() {},
     updateQuickGraphics() { app.html = app.renderQuickGraphicsInner() },
     drawSettingsTabContent() { app.html = app.renderTitleSettingRow(app.definitions.get('frame_generator')) },
@@ -60,7 +63,7 @@ function detecting(tab, saved) {
     },
     icons: {}, friendlyDescriptions: {}, esc: String, tx: String, isTitleModified: () => true,
     displayChoice: app.settingValue, renderResolutionSelectHtml: () => '', renderUpscalerModeSelectHtml: () => '',
-    renderXessBannerOnPlay: () => '', renderMfgBannerOnPlay: () => '',
+    renderXessBannerOnPlay: () => '', renderMfgBannerOnPlay: () => '', renderFsrBannerOnPlay: () => '',
   })
   if (tab === 'Play') app.updateQuickGraphics()
   else app.drawSettingsTabContent()
@@ -147,8 +150,8 @@ test('switching from XeSS 4x to Auto on Intel saves the FSR limit with the gener
   assert.deepEqual(app.batch, { frame_generator: 'default', frame_generation: '2x' })
 })
 
-test('Auto on AMD, explicit FSR and XeSS off Intel clamp high multipliers', () => {
-  for (const [gpu, generator] of [[amd, 'default'], [intel, 'fsr'], [nvidia, 'xess']]) {
+test('Auto on AMD and explicit FSR clamp high multipliers', () => {
+  for (const [gpu, generator] of [[amd, 'default'], [intel, 'fsr']]) {
     const app = launcher(gpu, { frame_generator: 'dlss', frame_generation: '3x' })
     app.saveTitleSetting('frame_generator', generator)
     assert.deepEqual(app.batch, { frame_generator: generator, frame_generation: '2x' })
@@ -159,7 +162,7 @@ test('Auto on AMD, explicit FSR and XeSS off Intel clamp high multipliers', () =
 test('Auto preserves the multiplier on NVIDIA and unknown GPUs, and valid choices stay untouched', () => {
   for (const [gpu, generator, amount] of [
     [nvidia, 'default', '4x'], [undefined, 'default', '4x'], [{ gpu: 'Unknown' }, 'default', '4x'],
-    [intel, 'xess', '4x'], [amd, 'default', '2x'], [amd, 'default', 'off'],
+    [intel, 'xess', '4x'], [amd, 'xess', '4x'], [nvidia, 'xess', '3x'], [amd, 'default', '2x'], [amd, 'default', 'off'],
   ]) {
     const app = launcher(gpu, { frame_generator: 'dlss', frame_generation: amount })
     app.saveTitleSetting('frame_generator', generator)

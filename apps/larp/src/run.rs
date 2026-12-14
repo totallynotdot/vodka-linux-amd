@@ -193,6 +193,7 @@ pub fn run(
         };
         if mnk::enabled() {
             larp_game::prompts::use_bound_keys(mnk::bound_keys());
+            larp_game::prompts::use_printed_letters(mnk::printed_letters());
         }
         if let Some(b) = larp_game::identify(&hash) {
             match selected {
@@ -315,6 +316,7 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::jobpool::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]

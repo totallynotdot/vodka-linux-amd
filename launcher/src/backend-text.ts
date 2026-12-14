@@ -52,7 +52,7 @@ export function backendText(source: string): string {
   }
   if (getLanguage() === 'en') return source
   // The expected directory can contain parentheses and is only shown here.
-  const missingShaders = /^Missing 'shader-replace' folder next to vodka\.exe \((.+)\)\. Extract the full vodka-win64\.zip archive \(including the shader-replace folder\) into one folder, not just the \.exe files\.$/.exec(source)
+  const missingShaders = /^Missing 'shader-replace' folder next to vodka\.exe \((.+)\)\. (?:Keep the shader-replace folder next to vodka\.exe\.|Extract the full vodka-win64\.zip archive \(including the shader-replace folder\) into one folder, not just the \.exe files\.)$/.exec(source)
   if (missingShaders) {
     return t('Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.') + ' (' + missingShaders[1] + ')'
   }

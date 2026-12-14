@@ -11,6 +11,9 @@ import tempfile
 import threading
 
 HERE = Path(__file__).resolve().parent
+# Source checkouts keep the portable wrappers separate from the native launcher.
+if (HERE / "portable" / "run.sh").is_file():
+    HERE = HERE / "portable"
 DEFAULT = "Inherit"
 SCALES = {
     "Native": "1.0", "Ultra quality": "0.77", "Quality": "0.6666666666666666",

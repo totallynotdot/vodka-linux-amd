@@ -1246,4 +1246,22 @@ mod tests {
             assert!(ReplacementHash::parse(invalid).is_none());
         }
     }
+
+    #[test]
+    fn formula_operation_synchronizes_each_same_round_operation() {
+        let source = include_str!("../../../shaders/replace/0aa7934094794dbf.compute.hlsl").replace("\r\n", "\n");
+        assert!(source.contains("InterlockedMax(sharedMaxOperations, operations)"));
+        assert!(source.contains("for (uint i = 0; i < sharedMaxOperations; ++i)"));
+        let loop_body = source
+            .split_once("for (uint i = 0; i < sharedMaxOperations; ++i)")
+            .expect("uniform operation loop")
+            .1;
+        let lane_guard_end = loop_body
+            .find("\n            }\n            // Every lane reaches each operation slot")
+            .expect("lane guard closes before barrier");
+        let barrier = loop_body
+            .find("AllMemoryBarrierWithGroupSync();")
+            .expect("operation barrier");
+        assert!(barrier > lane_guard_end, "barrier must be outside the per-stream guard");
+    }
 }

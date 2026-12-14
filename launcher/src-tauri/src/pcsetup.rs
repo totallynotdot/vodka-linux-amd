@@ -82,11 +82,13 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
 }
 
 /// The data of value `name` under `key` as `reg query` prints it.
+#[allow(dead_code)]
 fn reg_value(key: &str, name: &str) -> Option<String> {
     let text = run("reg.exe", &["query", key, "/v", name])?;
     parse_reg_value(&text, name)
 }
 
+#[allow(dead_code)]
 fn parse_reg_value(text: &str, name: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let line = line.trim();
@@ -102,6 +104,7 @@ fn parse_reg_value(text: &str, name: &str) -> Option<String> {
 }
 
 /// Lower-case image names of the running processes.
+#[allow(dead_code)]
 fn processes() -> Vec<String> {
     run("tasklist.exe", &["/FO", "CSV", "/NH"])
         .unwrap_or_default()
@@ -113,6 +116,7 @@ fn processes() -> Vec<String> {
 /// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
 /// A declined prompt (Start-Process fails, no process) exits 1223
 /// (ERROR_CANCELLED), not `exit $null`, which is 0.
+#[allow(dead_code)]
 fn elevated_powershell(script: &str) -> Result<()> {
     let inner = script.replace('\'', "''");
     let outer = format!(
@@ -139,9 +143,14 @@ struct Facts {
     vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
+    /// Mesa RADV version on Linux (e.g. (26, 3, 2)).
+    radv_version: Option<(u32, u32, u32)>,
+    radv_info: Option<String>,
     /// Hardware (non-software) adapters.
     adapters: usize,
     ram_gb: f64,
+    swap_gb: f64,
+    max_map_count: Option<u64>,
 }
 
 #[cfg(windows)]
@@ -197,13 +206,45 @@ fn facts() -> Facts {
     facts
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn facts() -> Facts {
+    let mut facts = Facts::default();
+    let gpus = crate::hardware::detect_linux_gpus();
+    facts.adapters = gpus.len();
+    if let Some(primary) = gpus.first() {
+        facts.gpu = primary.name.clone();
+        facts.vendor = primary.vendor;
+        facts.vram_gb = primary.vram_bytes as f64 / (1u64 << 30) as f64;
+        facts.radv_version = primary.driver_version;
+        facts.radv_info = primary.driver_info.clone();
+    }
+    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    facts.ram_gb = (kb as f64) / (1024.0 * 1024.0);
+                }
+            } else if let Some(rest) = line.strip_prefix("SwapTotal:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    facts.swap_gb = (kb as f64) / (1024.0 * 1024.0);
+                }
+            }
+        }
+    }
+    facts.max_map_count = fs::read_to_string("/proc/sys/vm/max_map_count")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    facts
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn facts() -> Facts {
     Facts::default()
 }
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
 /// 32.0.15.7216 → 572.16): the last digit of `c` and the four of `d`.
+#[allow(dead_code)]
 fn nvidia_version(umd: u64) -> (u32, u32) {
     let c = ((umd >> 16) & 0xffff) as u32;
     let d = (umd & 0xffff) as u32;
@@ -212,17 +253,20 @@ fn nvidia_version(umd: u64) -> (u32, u32) {
 }
 
 /// The oldest NVIDIA driver the Setup tab is happy with.
+#[allow(dead_code)]
 const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
 
 // ---------------------------------------------------------------------------
 // Checks
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 const MEMORY_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
 #[cfg(windows)]
 const GPU_PREFS_SUBKEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
 
 /// How the pagefile is set, from the `PagingFiles` value.
+#[allow(dead_code)]
 #[derive(Debug, PartialEq)]
 enum Pagefile {
     None,
@@ -233,6 +277,7 @@ enum Pagefile {
 }
 
 // Parse sizes from the right so spaces in the path do not affect its identity.
+#[allow(dead_code)]
 fn fixed_pagefile(entry: &str) -> Option<(&str, u64)> {
     let entry = entry.trim_start_matches(r"\??\");
     if entry.starts_with('?') {
@@ -248,6 +293,7 @@ fn fixed_pagefile(entry: &str) -> Option<(&str, u64)> {
     (initial != 0 || maximum != 0).then_some((path, maximum))
 }
 
+#[allow(dead_code)]
 fn parse_pagefile(data: &str) -> Pagefile {
     let mut limits = std::collections::BTreeMap::new();
     for entry in data.split("\\0").map(str::trim).filter(|e| !e.is_empty()) {
@@ -264,6 +310,7 @@ fn parse_pagefile(data: &str) -> Pagefile {
     }
 }
 
+#[allow(dead_code)]
 fn extract_drive(entry: &str) -> Option<String> {
     let trimmed = entry.trim().trim_start_matches(r"\??\");
     let bytes = trimmed.as_bytes();
@@ -277,6 +324,7 @@ fn extract_drive(entry: &str) -> Option<String> {
 /// Drives that have a system-managed pagefile according to `PagingFiles` (and
 /// `ExistingPageFiles` when `PagingFiles` uses `?:\pagefile.sys`), falling back
 /// to `sys_drive` when no explicit drive letter is present (#236).
+#[allow(dead_code)]
 fn managed_pagefile_drives(paging_files: &str, existing: Option<&str>, sys_drive: &str) -> Vec<String> {
     let mut drives = Vec::new();
     let mut saw_auto = false;
@@ -309,6 +357,7 @@ fn managed_pagefile_drives(paging_files: &str, existing: Option<&str>, sys_drive
     drives
 }
 
+#[allow(dead_code)]
 fn check_pagefile(facts: &Facts) -> Check {
     let title = "Windows pagefile";
     let raw = reg_value(MEMORY_KEY, "PagingFiles");
@@ -365,8 +414,23 @@ fn check_gpu(facts: &Facts) -> Check {
     if facts.gpu.is_empty() {
         return Check::new("gpu", title, Status::Info, "Could not be read.");
     }
-    let vram = format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb);
+    let vram = if facts.vram_gb > 0.0 {
+        format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb)
+    } else {
+        facts.gpu.clone()
+    };
     match facts.vendor {
+        0x1002 if cfg!(target_os = "linux") => {
+            let rdna4 = facts.gpu.contains("9070")
+                || facts.gpu.contains("9060")
+                || facts.gpu.to_ascii_uppercase().contains("GFX12");
+            let note = if rdna4 {
+                "RDNA 4 / Mesa RADV — native Wave32 shaders, FSR 4, and full Series X texture quality ready."
+            } else {
+                "AMD Radeon / Mesa RADV — Linux/AMD build active (1M view heap, Wave32/Wave64 fixes enabled)."
+            };
+            Check::new("gpu", title, Status::Ok, format!("{vram}. {note}"))
+        }
         0x10de => Check::new("gpu", title, Status::Ok, vram),
         0x1002 => Check::new("gpu", title, Status::Info, format!("{vram} · AMD Radeon (Experimental)")),
         _ => Check::new("gpu", title, Status::Warn, vram),
@@ -374,6 +438,48 @@ fn check_gpu(facts: &Facts) -> Check {
 }
 
 fn check_driver(facts: &Facts) -> Option<Check> {
+    #[cfg(target_os = "linux")]
+    if facts.vendor == 0x1002 {
+        let title = "Mesa RADV Vulkan driver";
+        let info = facts
+            .radv_info
+            .clone()
+            .unwrap_or_else(|| "Mesa RADV".into());
+        let rdna4 = facts.gpu.contains("9070")
+            || facts.gpu.contains("9060")
+            || facts.gpu.to_ascii_uppercase().contains("GFX12");
+        return Some(match facts.radv_version {
+            Some(ver) if ver >= (26, 3, 1) => Check::new(
+                "driver",
+                title,
+                Status::Ok,
+                if rdna4 {
+                    format!("{info} (includes Mesa 26.3.1+ RDNA 4 RT fixes).")
+                } else {
+                    format!("{info} (up-to-date Mesa RADV driver).")
+                },
+            ),
+            Some((maj, min, pat)) if rdna4 => Check::new(
+                "driver",
+                title,
+                Status::Warn,
+                format!("{info} ({maj}.{min}.{pat}) is older than 26.3.1: update Mesa for RDNA 4 RT stability or set RADV_DEBUG=bvh4."),
+            ),
+            Some(ver) if ver >= (25, 0, 0) => Check::new(
+                "driver",
+                title,
+                Status::Ok,
+                format!("{info} (RADV ready for RDNA 2/3)."),
+            ),
+            Some((maj, min, pat)) => Check::new(
+                "driver",
+                title,
+                Status::Warn,
+                format!("{info} ({maj}.{min}.{pat}) is older than 25.0: update Mesa RADV for best DX12/RT stability."),
+            ),
+            None => Check::new("driver", title, Status::Info, format!("{info}.")),
+        });
+    }
     let (major, minor) = facts.nvidia_driver?;
     let title = "NVIDIA driver";
     let detail = format!("Version {major}.{minor:02}.");
@@ -391,6 +497,23 @@ fn check_driver(facts: &Facts) -> Option<Check> {
 }
 
 fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
+    if facts.vram_gb >= 11.0 {
+        let title = "Settings for your VRAM";
+        if console == "series-x" && (texture == "default" || texture == "full") {
+            return Some(Check::new(
+                "preset",
+                title,
+                Status::Ok,
+                format!("{:.0} GB VRAM: running full Series X profile and Full texture detail.", facts.vram_gb),
+            ));
+        }
+        return Some(Check::new(
+            "preset",
+            title,
+            Status::Info,
+            format!("{:.0} GB VRAM can run full Series X profile and Full textures without VRAM downgrades.", facts.vram_gb),
+        ));
+    }
     let (want_console, want_texture) = recommended_preset(facts.vram_gb)?;
     let title = "Settings for your VRAM";
     let ok = console == want_console && (want_texture == "default" || texture == want_texture);
@@ -407,6 +530,7 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
     })
 }
 
+#[allow(dead_code)]
 fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     if facts.vendor != 0x10de {
         return None;
@@ -463,10 +587,12 @@ fn gpu_pref_value(exe: &Path) -> Result<String> {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn gpu_pref_value(_exe: &Path) -> Result<String> {
     bail!("GPU preferences are a Windows setting.")
 }
 
+#[allow(dead_code)]
 fn gpu_preference(field: &str) -> Option<&str> {
     let (key, value) = field.split_once('=')?;
     key.trim().eq_ignore_ascii_case("GpuPreference").then(|| value.trim())
@@ -513,6 +639,7 @@ fn set_gpu_pref_high(_exe: &Path) -> Result<()> {
     bail!("GPU preferences are a Windows setting.")
 }
 
+#[allow(dead_code)]
 fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
     if facts.adapters < 2 {
         return None;
@@ -565,6 +692,7 @@ fn hw_sch_mode() -> Option<u32> {
     None
 }
 
+#[allow(dead_code)]
 fn check_hags(facts: &Facts) -> Option<Check> {
     (facts.vendor == 0x10de).then(|| hags_check(hw_sch_mode()))
 }
@@ -579,10 +707,157 @@ fn hags_check(mode: Option<u32>) -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn check_proton(config: &Config) -> Check {
+    let title = "Proton & umu-run";
+    let protons = crate::config::find_proton_installations();
+    let active = if !config.paths.proton_path.as_os_str().is_empty() {
+        Some(config.paths.proton_path.clone())
+    } else {
+        protons.first().map(|p| p.path.clone())
+    };
+    let Some(path) = active.filter(|p| p.join("proton").is_file()) else {
+        return Check::new(
+            "proton",
+            title,
+            Status::Bad,
+            "No Proton installation found. Install GE-Proton11-16+ (via ProtonUp-Qt or Steam compatibilitytools.d) and select it in Settings -> Game & Paths.",
+        );
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let matched = protons.iter().find(|p| p.path == path);
+    let fsr4 = matched.map_or_else(
+        || {
+            fs::read_to_string(path.join("proton"))
+                .is_ok_and(|s| s.contains("PROTON_FSR4_UPGRADE"))
+        },
+        |p| p.fsr4_capable,
+    );
+    let umu = crate::process::find_umu_run().is_some();
+    if let Some(warn) = matched.and_then(|p| p.warning.as_deref()) {
+        return Check::new("proton", title, Status::Warn, format!("{name}: {warn}"));
+    }
+    let umu_note = if umu { "umu-run active" } else { "using direct proton run (install umu-launcher for best integration)" };
+    if fsr4 {
+        Check::new(
+            "proton",
+            title,
+            if umu { Status::Ok } else { Status::Warn },
+            format!("{name} · FSR 4 upgrade supported · {umu_note}."),
+        )
+    } else {
+        Check::new(
+            "proton",
+            title,
+            Status::Warn,
+            format!("{name} does not advertise PROTON_FSR4_UPGRADE ({umu_note}). Use GE-Proton11-16+ for FSR 4."),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_prefix(config: &Config) -> Check {
+    let title = "Proton Wine prefix";
+    let prefix = if !config.paths.wine_prefix.as_os_str().is_empty() {
+        config.paths.wine_prefix.clone()
+    } else {
+        crate::config::default_wine_prefix()
+    };
+    let d3dcomp = [
+        prefix.join("pfx/drive_c/windows/system32/d3dcompiler_47.dll"),
+        prefix.join("drive_c/windows/system32/d3dcompiler_47.dll"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+    let native_d3dcomp = d3dcomp
+        .as_ref()
+        .and_then(|p| fs::metadata(p).ok())
+        .is_some_and(|m| m.len() > 1_000_000);
+    let win11 = crate::process::prefix_has_vodka_win11(&prefix);
+    if win11 && native_d3dcomp {
+        Check::new(
+            "prefix",
+            title,
+            Status::Ok,
+            format!("{} · vodka.exe set to Win11 (FSR FG ready) · native d3dcompiler_47.dll installed.", prefix.display()),
+        )
+    } else if !win11 {
+        Check::new(
+            "prefix",
+            title,
+            Status::Warn,
+            format!("{} is missing AppDefaults\\vodka.exe = win11 (needed for AMD FSR Frame Generation).", prefix.display()),
+        )
+        .fix("Configure Proton prefix", false, false)
+    } else {
+        Check::new(
+            "prefix",
+            title,
+            Status::Warn,
+            format!("{} has vodka.exe = win11, but native d3dcompiler_47.dll was not detected; run linux/setup.sh if shader compilation fails.", prefix.display()),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_gpu_pin(facts: &Facts, config: &Config) -> Option<Check> {
+    if facts.adapters < 2 {
+        return None;
+    }
+    let title = "Discrete GPU selection";
+    let filter = config.launch.vkd3d_device_filter.trim();
+    Some(if !filter.is_empty() {
+        Check::new(
+            "gpupref",
+            title,
+            Status::Ok,
+            format!("Pinned to \"{filter}\" via VKD3D_FILTER_DEVICE_NAME (prevents running on integrated GPU)."),
+        )
+    } else {
+        Check::new(
+            "gpupref",
+            title,
+            Status::Warn,
+            "Multiple GPUs detected (discrete + integrated). Set VKD3D Device Filter in Settings -> Game & Paths to pin your discrete GPU.",
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn check_fsr_runtime(config: &Config, root: &Path) -> Check {
+    let title = "AMD FidelityFX FSR 4 runtime";
+    let fsr_dir = crate::process::resolve_fsr_dir(root, &config.paths.game_dir);
+    let all_present = [
+        "amd_fidelityfx_loader_dx12.dll",
+        "amd_fidelityfx_upscaler_dx12.dll",
+        "amd_fidelityfx_framegeneration_dx12.dll",
+    ]
+    .iter()
+    .all(|f| fsr_dir.join(f).is_file());
+    if all_present {
+        Check::new(
+            "fsr",
+            title,
+            Status::Ok,
+            format!("Found AMD FidelityFX DX12 DLLs in {}.", fsr_dir.display()),
+        )
+    } else {
+        Check::new(
+            "fsr",
+            title,
+            Status::Warn,
+            "AMD FidelityFX DX12 DLLs not found. Install AMD FidelityFX FSR in the Runtimes tab for FSR 4 upscaling and 2× Frame Generation.",
+        )
+    }
+}
+
 /// Files of the game dump whose absence the title asserts on.
 const GAME_FILES: &[(&str, &str)] = &[
     ("appdata0.rpf", "appdata0.rpf next to game_scarlett_master.exe"),
-    (r"data\ttdb\graphics\ttdb_graphics.ttpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"),
+    ("data/ttdb/graphics/ttdb_graphics.ttpf", "data/ttdb/graphics/ttdb_graphics.ttpf"),
 ];
 
 fn check_game_files(game_dir: &Path) -> Check {
@@ -631,7 +906,7 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
         return config.paths.shader_replace.is_dir().then(|| config.paths.shader_replace.clone());
     }
     let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    [root.join("shader-replace"), source_shaders]
+    [root.join("shader-replace"), root.join("../../shader-replace"), source_shaders]
         .into_iter()
         .find(|p| p.is_dir())
 }
@@ -752,6 +1027,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
 
 /// Programs that remap controllers (and can swap or double buttons) and
 /// overlays that hook the game's presentation.
+#[allow(dead_code)]
 const REMAPPERS: &[(&str, &str)] = &[
     ("ds4windows.exe", "DS4Windows"),
     ("dsx.exe", "DSX"),
@@ -761,14 +1037,17 @@ const REMAPPERS: &[(&str, &str)] = &[
     ("joytokey.exe", "JoyToKey"),
     ("antimicrox.exe", "AntiMicroX"),
 ];
+#[allow(dead_code)]
 const OVERLAYS: &[(&str, &str)] = &[("rtss.exe", "RivaTuner Statistics Server"), ("msiafterburner.exe", "MSI Afterburner")];
 
+#[allow(dead_code)]
 fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = list.iter().filter(|(exe, _)| procs.iter().any(|p| p == exe)).map(|(_, n)| *n).collect();
     found.dedup();
     found
 }
 
+#[allow(dead_code)]
 fn check_controllers(procs: &[String]) -> Check {
     let title = "Controller remappers";
     let found = running(REMAPPERS, procs);
@@ -792,6 +1071,7 @@ fn check_controllers(procs: &[String]) -> Check {
     }
 }
 
+#[allow(dead_code)]
 fn check_overlays(procs: &[String]) -> Option<Check> {
     let found = running(OVERLAYS, procs);
     (!found.is_empty()).then(|| {
@@ -811,7 +1091,20 @@ fn free_gb(path: &Path) -> Option<f64> {
     text.trim().parse::<f64>().ok().map(|b| b / (1u64 << 30) as f64)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn free_gb(path: &Path) -> Option<f64> {
+    let existing = path.ancestors().find(|p| p.exists())?;
+    let out = command("df").args(["-PB1"]).arg(existing).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let data_line = text.lines().nth(1)?;
+    let avail: u64 = data_line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(avail as f64 / (1u64 << 30) as f64)
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn free_gb(_path: &Path) -> Option<f64> {
     None
 }
@@ -823,9 +1116,23 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     if facts.ram_gb > 0.0 {
         if facts.ram_gb < 15.0 {
             status = Status::Warn;
-            notes.push(format!("{:.0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.", facts.ram_gb));
+            notes.push(format!("{:.0} GB RAM: 16 GB or more is recommended; keep swap enabled and close other heavy apps.", facts.ram_gb));
         } else {
             notes.push(format!("{:.0} GB RAM.", facts.ram_gb));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if facts.swap_gb > 0.0 {
+            notes.push(format!("{:.0} GB swap.", facts.swap_gb));
+        }
+        if let Some(maps) = facts.max_map_count {
+            if maps < 524_288 {
+                status = Status::Warn;
+                notes.push(format!("vm.max_map_count={maps} (raise to >= 1048576 for GTA VI memory mappings)."));
+            } else {
+                notes.push(format!("vm.max_map_count={maps}."));
+            }
         }
     }
     if let Some(free) = (!cache_dir.as_os_str().is_empty()).then(|| free_gb(cache_dir)).flatten() {
@@ -849,26 +1156,43 @@ fn setup_runner(exe: &Path) -> Result<&Path> {
 /// Every check, for the launcher's config and the settings it read.
 pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
-    let procs = processes();
-    let mut checks = vec![check_gpu(&facts)];
-    checks.extend(check_driver(&facts));
-    checks.extend(check_preset(&facts, console, texture));
-    checks.push(check_pagefile(&facts));
-    if let Ok(exe) = setup_runner(&config.paths.larp_exe) {
-        if let Some(reason) = crate::cpu::incompatibility(exe) {
-            checks.push(Check::new("cpu", "CPU", Status::Bad, reason));
-        } else {
-            checks.extend(check_nvprofile(&facts, exe, root));
-        }
-        checks.extend(check_gpu_preference(&facts, exe));
+    #[cfg(target_os = "linux")]
+    {
+        let mut checks = vec![check_gpu(&facts)];
+        checks.extend(check_driver(&facts));
+        checks.push(check_proton(config));
+        checks.push(check_prefix(config));
+        checks.push(check_fsr_runtime(config, root));
+        checks.extend(check_preset(&facts, console, texture));
+        checks.extend(check_linux_gpu_pin(&facts, config));
+        checks.push(check_game_files(&config.paths.game_dir));
+        checks.push(check_shader_replace(config, root));
+        checks.push(check_memory(&facts, &config.paths.cache_dir));
+        return checks;
     }
-    checks.extend(check_hags(&facts));
-    checks.push(check_game_files(&config.paths.game_dir));
-    checks.push(check_shader_replace(config, root));
-    checks.push(check_controllers(&procs));
-    checks.extend(check_overlays(&procs));
-    checks.push(check_memory(&facts, &config.paths.cache_dir));
-    checks
+    #[cfg(not(target_os = "linux"))]
+    {
+        let procs = processes();
+        let mut checks = vec![check_gpu(&facts)];
+        checks.extend(check_driver(&facts));
+        checks.extend(check_preset(&facts, console, texture));
+        checks.push(check_pagefile(&facts));
+        if let Ok(exe) = setup_runner(&config.paths.larp_exe) {
+            if let Some(reason) = crate::cpu::incompatibility(exe) {
+                checks.push(Check::new("cpu", "CPU", Status::Bad, reason));
+            } else {
+                checks.extend(check_nvprofile(&facts, exe, root));
+            }
+            checks.extend(check_gpu_preference(&facts, exe));
+        }
+        checks.extend(check_hags(&facts));
+        checks.push(check_game_files(&config.paths.game_dir));
+        checks.push(check_shader_replace(config, root));
+        checks.push(check_controllers(&procs));
+        checks.extend(check_overlays(&procs));
+        checks.push(check_memory(&facts, &config.paths.cache_dir));
+        checks
+    }
 }
 
 enum SetupFix<'a> {
@@ -893,6 +1217,14 @@ fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
 
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
+    #[cfg(target_os = "linux")]
+    if id == "prefix" {
+        return if crate::process::apply_vodka_win11_appdefault(config)? {
+            Ok("Configured HKCU\\Software\\Wine\\AppDefaults\\vodka.exe = win11 in the Proton prefix.".into())
+        } else {
+            Ok("Proton prefix already has vodka.exe = win11.".into())
+        };
+    }
     match setup_fix(id, &config.paths.larp_exe)? {
         SetupFix::Pagefile => {
             let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
@@ -980,6 +1312,15 @@ pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
                 }
             }
         }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates.push((home.join(".local/share/larp/data"), "LarpCity (Linux)".into()));
+        candidates.push((home.join(".local/share/larp/test-data/data"), "LARP Test Data".into()));
+        candidates.push((home.join(".local/share/larp/test-data/data.base"), "LARP Base Save".into()));
+        candidates.push((home.join(".local/share/vodka/data"), "VODKA (Linux)".into()));
+        candidates.push((home.join("Downloads/Larp (1)/Larp/data"), "Larp (1)".into()));
+        candidates.push((home.join("Downloads/Larp/data"), "Larp (Downloads)".into()));
     }
     collect_sources(current, candidates, extra)
 }
@@ -1205,9 +1546,16 @@ mod tests {
     fn radeon_does_not_offer_nvidia_fixes() {
         let facts = Facts { vendor: 0x1002, gpu: "AMD Radeon".into(), vram_gb: 12., ..Facts::default() };
         let check = check_gpu(&facts);
-        assert_eq!(check.status, Status::Info);
+        assert_eq!(check.status, if cfg!(target_os = "linux") { Status::Ok } else { Status::Info });
         assert!(check.fix.is_none());
+        #[cfg(not(target_os = "linux"))]
         assert!(check_driver(&facts).is_none());
+        #[cfg(target_os = "linux")]
+        {
+            let driver = check_driver(&facts).unwrap();
+            assert_eq!(driver.title, "Mesa RADV Vulkan driver");
+            assert!(driver.fix.is_none());
+        }
     }
 
     #[test]
