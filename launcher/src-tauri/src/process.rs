@@ -3152,6 +3152,7 @@ mod tests {
         let diagnose = |record: &str, stderr: &[&str]| {
             fs::write(&log, record).unwrap();
             let mut report = RunReport {
+                windows_exit_code: None,
                 exit: ExitStatus::from_raw(0x887A_0005),
                 pid: 42,
                 started: 17,
