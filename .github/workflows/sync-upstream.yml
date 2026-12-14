@@ -40,7 +40,7 @@ jobs:
           permission-workflows: write
           permission-checks: read
           permission-statuses: read
-      - name: Synchronize both destinations independently
+      - name: Synchronize upstream and README source versions for each destination
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           UPSTREAM_SYNC_ENABLED: ${{ vars.UPSTREAM_SYNC_ENABLED }}

@@ -1,6 +1,14 @@
 # VODKA (Linux + AMD Radeon Edition)
 
-> **Linux + AMD Radeon (RDNA 2 / 3 / 4 · Mesa RADV · GE-Proton) Fork** — Synced with upstream **[skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.7.0**. Includes a native Linux GTK3/WebKit2GTK launcher, universal RDNA 2/3/4 defaults (FSR 3.1 on RX 6000/7000, native FP8 FSR 4.1.1 on RX 9000) + FSR 2× Frame Gen, v0.6.x texture-streaming & aiming/zooming micro-stutter fixes, and the RADV open-mouth / facial animation fix (`0aa7934094794dbf` + `LARP_COHERENT_VIEWS=1` + partial-wave FP16 `half_sum`).
+<!-- vodka-source-version:start -->
+**Current source on `main`: VODKA v0.7.1** — Particle fix, Linux launcher, shader preparation and stability.
+
+Upstream snapshot: [`0585b4086b34`](https://github.com/skuza-oss/vodka/commit/0585b4086b34ce767e0e2e16274ddab240ceba9a). [v0.7.1 changelog](CHANGELOG.md#071---particle-fix-linux-launcher-shader-preparation-and-stability). The native launcher uses the same version.
+
+This describes the source checkout, not a published binary. Older archive examples and benchmark versions below retain their original versions.
+<!-- vodka-source-version:end -->
+
+> **Linux + AMD Radeon (RDNA 2 / 3 / 4 · Mesa RADV · GE-Proton) Fork** — Includes a native Linux GTK3/WebKit2GTK launcher, universal RDNA 2/3/4 defaults (FSR 3.1 on RX 6000/7000, native FP8 FSR 4.1.1 on RX 9000) + FSR 2× Frame Gen, v0.6.x texture-streaming & aiming/zooming micro-stutter fixes, and the RADV open-mouth / facial animation fix (`0aa7934094794dbf` + `LARP_COHERENT_VIEWS=1` + partial-wave FP16 `half_sum`).
 >
 > **See [`README-LINUX-AMD.md`](README-LINUX-AMD.md)** for Linux + AMD installation and quick-start instructions.
 
