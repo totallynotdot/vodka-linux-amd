@@ -3766,7 +3766,13 @@ mod tests {
             #[cfg(not(target_os = "linux"))]
             assert!(prep.get_args().next().is_none());
             #[cfg(target_os = "linux")]
-            assert!(!prep.get_args().any(|arg| arg == "--execute" || arg == "run"));
+            {
+                // Direct Proton needs its own `run` verb before the executable;
+                // neither runner has received a VODKA subcommand yet.
+                let args: Vec<_> = prep.get_args().collect();
+                let exe = cfg.paths.larp_exe.as_os_str();
+                assert!(args == [exe] || args == [std::ffi::OsStr::new("run"), exe]);
+            }
             assert!(child_env(&prep, "LARP_MNK_BINDINGS").is_none());
             assert!(!root.join(MFG_UI_INI).exists());
             let play = prepare_command(cfg, root, Kind::Play).unwrap();
