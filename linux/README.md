@@ -1,5 +1,19 @@
 # VODKA on Linux (experimental)
 
+<!-- vodka-source-version:start -->
+**Current source on `main`: VODKA v0.7.2** — Launcher redesign, shader performance, memory use and ray tracing stability.
+
+Upstream snapshot: [`eeb86aeed707`](https://github.com/skuza-oss/vodka/commit/eeb86aeed707beb080e1be68b2aec411ac8d9cbd). [v0.7.2 changelog](../CHANGELOG.md#072---launcher-redesign-shader-performance-memory-use-and-ray-tracing-stability). The native launcher uses the same version.
+
+This describes the source checkout, not a published binary. Older archive examples and benchmark versions below retain their original versions.
+<!-- vodka-source-version:end -->
+
+In this fork’s source checkout, the portable ZIP helpers described below live in
+`linux/portable/`: use `linux/portable/run.sh`, `linux/portable/setup.sh` and
+`linux/portable/build.sh`. Release ZIPs install them at the paths shown below.
+The existing `linux/*.sh` helpers serve the native Linux launcher and retain their
+profile, configuration and AMD defaults; see [README-LINUX-AMD.md](../README-LINUX-AMD.md).
+
 The Linux desktop launcher runs natively with Python and Tk. It starts the Windows runtime with [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) and Proton, or with a configured Wine prefix. The scripts launch the command-line runtime directly. They do not require WebView2 or the Windows installer. Direct3D 12 runs through [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton). Skip the Windows Agility SDK download on Linux.
 
 You need an x86-64-v3 CPU with AVX2, a current 64-bit Vulkan driver, a supported GPU and your own game files. Check `vulkaninfo --summary` for the hardware GPU before troubleshooting VODKA. A software renderer is unsuitable. The community reported gameplay on NVIDIA with GE-Proton 11-17 in [#204](https://github.com/skuza-oss/vodka/pull/204). That report covers an earlier build. Other drivers, GPUs and releases need testing.
@@ -83,6 +97,42 @@ The graphics driver must expose Shader Model 6.6 and enhanced barriers through v
 - For missing imports, check the complete archive and the chosen runner's x64 libraries. For shader errors, check the matching `shader-replace/` folder and verified compiler. Use a fresh folder if an existing DLL conflicts. An SDK cabinet warning about extra bytes at the end can occur during extraction. Both hashes must pass.
 - If the log says `Load4` is missing on `RWByteAddressBuffer` while compiling `copies of positions`, check which shader compiler Wine loaded. Run `bash linux/setup.sh --check` from the extracted archive. If the compiler is missing, use `bash linux/setup.sh --install-compiler`, then launch through `linux/run.sh`. It requests the native compiler for that launch only. The expected x64 DLL SHA-256 is `3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914`. With hardware ray tracing enabled and supported, look for `host ray tracing: on` in the startup log. See [the Proton report in #3](https://github.com/skuza-oss/vodka/issues/3).
 - For a vkd3d-proton shader translation failure, try the experimental `LARP_LOOP_SHAPE=1` on a build that includes [#745](https://github.com/skuza-oss/vodka/pull/745). This changes shader translation and may rebuild caches. Unset it to restore the default. Include the runner, GPU, driver and terminal output when reporting a problem.
+
+## Experimental command allocator options
+
+`LARP_ALLOCATOR_TRIM` and `LARP_ALLOCATOR_SPLIT` are optional experiments for suspected driver-side command-buffer memory retention, particularly with RADV and vkd3d-proton. **Both are off by default and require further testing.** They are not a confirmed fix for all VRAM growth or for a leak in VODKA 0.7.0. Set a flag to `1` before starting the launcher or runtime to enable it; leave it unset or set it to `0` to disable it. Restart the launcher and game after changing flags.
+
+| Variable | Effect |
+| --- | --- |
+| `LARP_ALLOCATOR_TRIM=1` | During the periodic sweep, destroys excess idle command allocators and rotates sufficiently old free allocators in batches. Only allocators with no outstanding recording or lease are eligible. |
+| `LARP_ALLOCATOR_SPLIT=1` | Gives small lists sent ahead of submissions and copy lists separate allocator pools from the title's recordings. This changes a hot path; its benefit over trimming alone is unproven. |
+
+For the installed native Linux launcher, try trimming alone first:
+
+```bash
+LARP_ALLOCATOR_TRIM=1 "$HOME/Applications/VodkaLinux/vodka-launcher"
+```
+
+To test trimming and splitting together:
+
+```bash
+LARP_ALLOCATOR_TRIM=1 LARP_ALLOCATOR_SPLIT=1 "$HOME/Applications/VodkaLinux/vodka-launcher"
+```
+
+The same variables can prefix the CLI wrapper command. Neither flag is enabled automatically by the launcher or by choosing the `main` or `zen3` branch. The flags are independent; unsetting both restores the default allocator behavior. A trim-enabled run logs `command allocators: idle ones destroyed (LARP_ALLOCATOR_TRIM)` when eligible allocators are destroyed; these messages are rate-limited and include a cumulative total.
+
+Advanced trim settings are optional and only take effect when trimming is enabled:
+
+| Variable | Default | Meaning |
+| --- | ---: | --- |
+| `LARP_ALLOCATOR_KEEP` | `48` | Free allocators retained per pool by idle trimming, regardless of idle time. Rotation can still retire these. With splitting enabled, pools are separate for each command-list type and class. |
+| `LARP_ALLOCATOR_IDLE_MS` | `20000` | Minimum idle time for trimming allocators beyond the retained count. |
+| `LARP_ALLOCATOR_AGE_MS` | `60000` | Minimum age since creation for rotation of free allocators. |
+| `LARP_ALLOCATOR_BATCH` | `12` | Minimum number of old free allocators in a pool before rotation occurs. |
+
+Validation must include sustained movement and traversal, not only standing still. Driver command-buffer retention may depend on the commands recorded as scenes change. Compare the same save, route, duration, settings, warmed-cache state, GPU, driver and Proton version with neither flag, trimming alone, and both flags. Keep the display awake, track per-process VRAM, system-backed GPU memory and RAM, and record hitches, crashes and GPU resets. More VRAM while entering new areas can also reflect live assets or caches; total usage alone does not identify a leak.
+
+Local Zen3 testing completed a 25-minute trim-plus-split session without an observed crash or GPU reset. Only its first eight minutes matched the earlier stationary test, and that portion showed no clear additional benefit from splitting. Later driving and scene changes prevent a controlled full-run comparison. This is preliminary evidence, not proof of leak elimination or long-session stability; repeated matched traversal tests are still needed.
 
 ## Build from a source checkout
 

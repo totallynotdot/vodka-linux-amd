@@ -26,14 +26,14 @@ fn fake_package(command: &mut Command, root: &Path) {
     fs::write(install.join("vodka.exe"), b"core").unwrap();
     fs::write(install.join("shader-replace/test.dxil"), b"shader").unwrap();
     fs::write(install.join("d3dcompiler_47.dll"), b"fixture").unwrap();
-    let common = include_str!("../../../../linux/common.sh").replace(
+    let common = include_str!("../../../../linux/portable/common.sh").replace(
         "3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914",
         &format!("{:x}", Sha256::digest(b"fixture")),
     );
     for (name, text) in [
         ("common.sh", common.as_str()),
-        ("run.sh", include_str!("../../../../linux/run.sh")),
-        ("setup.sh", include_str!("../../../../linux/setup.sh")),
+        ("run.sh", include_str!("../../../../linux/portable/run.sh")),
+        ("setup.sh", include_str!("../../../../linux/portable/setup.sh")),
     ] {
         fs::write(linux.join(name), text.replace("\r\n", "\n")).unwrap();
     }
@@ -85,6 +85,8 @@ fn native_argv_environment_checks_and_fallback() {
         let base = root.join(".config/vodka");
         let mut c = Config::initial(&base);
         assert_eq!(c.paths.larp_exe, root.join("install/vodka.exe"));
+        c.launch.console = "series-s".into();
+        c.launch.fsr4_upgrade = false;
         assert_eq!(c.paths.data_dir, root.join(".local/share/vodka/data"));
         assert_eq!(c.paths.cache_dir, root.join(".cache/vodka"));
         c.paths.game_dir = root.join("日本 '$ test");

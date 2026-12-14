@@ -371,9 +371,9 @@ $subfolders = @{
     'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
 }
 $copies = [ordered]@{
-    'linux/run.sh' = 'linux\run.sh'
-    'linux/setup.sh' = 'linux\setup.sh'
-    'linux/common.sh' = 'linux\common.sh'
+    'linux/run.sh' = 'linux\portable\run.sh'
+    'linux/setup.sh' = 'linux\portable\setup.sh'
+    'linux/common.sh' = 'linux\portable\common.sh'
     'linux/README.md' = 'linux\README.md'
     'LICENSE' = 'LICENSE'
     'README.md' = 'README.md'

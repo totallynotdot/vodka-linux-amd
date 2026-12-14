@@ -78,7 +78,8 @@ def smoke(args, base):
         path = stage / name
         path.parent.mkdir(parents=True, exist_ok=True)
         if name.startswith("linux/"):
-            shutil.copyfile(ROOT / name, path)
+            source = ROOT / "linux/portable" / Path(name).name if name.endswith(".sh") else ROOT / name
+            shutil.copyfile(source, path)
         else:
             path.write_bytes(b"fixture")
     (stage / "vodka.exe").write_bytes(f"VODKA-BUILD-ID:{args.build_id};".encode())

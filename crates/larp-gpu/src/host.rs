@@ -782,9 +782,12 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
-    crate::drivercache::start();
+    if !on_wine() && larp_shader::emit::host_nvidia() {
+        crate::drivercache::start();
+    }
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
+    crate::allocators::trim_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -5171,7 +5174,17 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+/// Maximum host lists allowed in flight ahead of the lander (`LARP_LATE_MOST`, default 512).
+fn late_most() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("LARP_LATE_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(512)
+            .clamp(64, 2048)
+    })
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -8111,7 +8124,7 @@ impl Host {
             Some(list) => list,
             None => self.closed_list(kind)?,
         };
-        match crate::submitzones::host(|| crate::allocators::open(kind, &list)) {
+        match crate::submitzones::host(|| crate::allocators::open_small(kind, &list)) {
             Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "submissions: a list sent ahead of one did not open");
@@ -8538,7 +8551,7 @@ impl Host {
             Some(list) => list,
             None => self.closed_list(crate::allocators::COPY)?,
         };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COPY, &list)) {
+        match crate::submitzones::host(|| crate::allocators::open_small(crate::allocators::COPY, &list)) {
             Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "copy queue: no list");
@@ -11034,6 +11047,8 @@ impl Host {
             crate::list::recycle(lists, &order);
             return None;
         };
+        let submitted_queue = sent.queue;
+        let submitted_lists = order.len();
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -11073,16 +11088,21 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            let limit = late_most();
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
+        }
+        // Notify closed-loop FG midframe pacer (`LARP_FG_MIDFRAME`) when lists land on GRAPHICS.
+        if submitted_queue == crate::queues::GRAPHICS {
+            crate::dlssfg::graphics_submitted(self, submitted_lists);
         }
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
@@ -15116,7 +15136,7 @@ unsafe extern "system" {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
+pub fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};

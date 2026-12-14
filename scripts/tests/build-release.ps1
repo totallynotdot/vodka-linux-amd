@@ -55,6 +55,9 @@ try {
     Set-FixtureFile 'CHANGELOG.md' "## Unreleased`n## 1.2.3 - Example"
     $linux = @('linux/setup.sh', 'linux/run.sh', 'linux/common.sh', 'linux/README.md')
     foreach ($file in $linux) { Set-FixtureFile $file 'fixture' }
+    foreach ($file in @('setup.sh', 'run.sh', 'common.sh')) {
+        Set-FixtureFile "linux/portable/$file" 'portable fixture'
+    }
     Set-FixtureFile 'linux/build.sh' 'source only'
     Set-FixtureFile 'linux/launcher.py' 'print(1)'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\..\linux\package.py') -Destination (Join-Path $fixture 'linux\package.py')
@@ -152,6 +155,14 @@ try {
     try {
         $scripts = @($archive.Entries.FullName -like 'linux/*')
         if (Compare-Object $linux $scripts) { throw "Unexpected Linux files: $scripts" }
+        foreach ($file in @('setup.sh', 'run.sh', 'common.sh')) {
+            $reader = [IO.StreamReader]::new($archive.GetEntry("linux/$file").Open())
+            try {
+                if ($reader.ReadToEnd() -ne 'portable fixture') {
+                    throw "Packaged native helper instead of portable helper: $file"
+                }
+            } finally { $reader.Dispose() }
+        }
         $shaders = @($archive.Entries.FullName -like 'shader-replace/*')
         $expected = @('shader-replace/bbbbbbbbbbbbbbbb.compute.dxil', "shader-replace/$shadow.dxil", $odName)
         if (Compare-Object $expected $shaders) {

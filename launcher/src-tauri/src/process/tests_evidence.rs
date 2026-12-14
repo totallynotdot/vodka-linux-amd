@@ -861,3 +861,18 @@ fn panics_are_not_reported_as_vram_problems() {
     assert!(text.contains("opt.rs:4211"));
     assert!(!text.contains("VRAM"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn guest_fault_is_failure_even_when_the_wrapper_returns_success() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut report = RunReport {
+        exit: ExitStatus::from_raw(0),
+        pid: 0, started: 0, unknown_prepare: false, compatibility_mode: false,
+        diagnostics: Diagnostics::default(),
+    };
+    assert!(report.succeeded());
+    report.diagnostics.fault.push("unhandled exception 0xc0000005 at 0x1234".into());
+    assert_eq!(report.exit_code(), Some(0xc0000005u32 as i32));
+    assert!(!report.succeeded());
+}

@@ -105,6 +105,17 @@ impl Environment {
     }
     pub(crate) fn populate(&self, c: &mut Config) -> Result<()> {
         let p = &mut c.paths;
+        // Import the fork's pre-0.7.2 paths once. New runner settings take precedence.
+        if c.linux.proton.as_os_str().is_empty() {
+            c.linux.proton = std::mem::take(&mut p.proton_path);
+        } else {
+            p.proton_path.clear();
+        }
+        if c.linux.proton_prefix.as_os_str().is_empty() {
+            c.linux.proton_prefix = std::mem::take(&mut p.wine_prefix);
+        } else {
+            p.wine_prefix.clear();
+        }
         let game_auto = p.game_dir.as_os_str().is_empty();
         let data_auto = p.data_dir.as_os_str().is_empty();
         let cache_auto = p.cache_dir.as_os_str().is_empty();
@@ -205,6 +216,16 @@ pub(crate) fn initial(_: &Path) -> Config {
         c.linux.runner = super::Runner::Wine;
     }
     let _ = env.populate(&mut c);
+    let gpus = super::detect_linux_gpus();
+    if let Some(primary) = gpus.first() {
+        if primary.vram_bytes >= 11 * (1u64 << 30) {
+            c.launch.console = "series-x".into();
+        }
+        c.launch.fsr4_upgrade = primary.is_rdna4();
+        if gpus.len() >= 2 && primary.discrete {
+            c.launch.vkd3d_device_filter = primary.filter_name.clone();
+        }
+    }
     if let Ok(install) = Install::resolve(&env, &c.paths.shader_replace) {
         c.paths.larp_exe = install.core;
     }
@@ -222,7 +243,10 @@ impl Install {
         let exe = env::current_exe()?;
         let dev = cfg!(debug_assertions)
             .then(|| env.path("VODKA_DEV_ROOT"))
-            .flatten();
+            .flatten()
+            .or_else(|| exe.ancestors().find(|root| {
+                root.join(".larp-root").is_file() && root.join("linux/portable/run.sh").is_file()
+            }).map(Path::to_owned));
         let root = dev
             .as_deref()
             .unwrap_or(exe.parent().context("Missing launcher directory")?);
@@ -230,7 +254,11 @@ impl Install {
     }
     fn at(env: &Environment, root: &Path, pack: &Path, dev: bool) -> Result<Self> {
         let root = env.expand(root)?.canonicalize()?;
-        let scripts = root.join("linux");
+        let scripts = if root.join("linux/portable/run.sh").is_file() {
+            root.join("linux/portable")
+        } else {
+            root.join("linux")
+        };
         for name in ["run.sh", "setup.sh", "common.sh"] {
             let file = scripts.join(name);
             ensure!(
@@ -314,6 +342,27 @@ fn locale(vars: impl Iterator<Item = String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn previous_fork_paths_migrate_without_overwriting_current_runner_choices() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = Environment(BTreeMap::from([("HOME".into(), temp.path().as_os_str().to_owned())]));
+        let mut c: Config = serde_json::from_value(serde_json::json!({
+            "paths": { "protonPath": "/legacy/proton", "winePrefix": "/legacy/prefix" },
+            "launch": { "fsr4Upgrade": true, "radvTransferQueue": false }
+        })).unwrap();
+        env.populate(&mut c).unwrap();
+        assert_eq!(c.linux.proton, Path::new("/legacy/proton"));
+        assert_eq!(c.linux.proton_prefix, Path::new("/legacy/prefix"));
+        assert!(c.launch.fsr4_upgrade && !c.launch.radv_transfer_queue);
+        c.paths.proton_path = "/stale/proton".into();
+        c.paths.wine_prefix = "/stale/prefix".into();
+        env.populate(&mut c).unwrap();
+        assert_eq!(c.linux.proton, Path::new("/legacy/proton"));
+        assert_eq!(c.linux.proton_prefix, Path::new("/legacy/prefix"));
+        assert!(c.paths.proton_path.as_os_str().is_empty());
+        assert!(c.paths.wine_prefix.as_os_str().is_empty());
+    }
+
     #[test]
     fn locale_stops_at_the_first_nonempty_category() {
         assert_eq!(

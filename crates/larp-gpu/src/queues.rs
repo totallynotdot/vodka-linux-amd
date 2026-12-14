@@ -88,11 +88,15 @@ pub(crate) const COMPUTE: usize = 1;
 pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // Default ON in VODKA (benchmarked +14.2% city 1% lows, faster load); opt out via `LARP_ASYNC_COMPUTE=0`/`off`.
+        // Default OFF on AMD and under Wine/Proton (compute-queue layout transitions
+        // to COMMON can conflict with RADV DCC/HTILE decompression); still opt-in via
+        // `LARP_ASYNC_COMPUTE=1`. Default ON on native Windows NVIDIA.
+        let default_on = !crate::host::on_wine() && !larp_shader::emit::host_is_amd();
         let on = !one()
             && match std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
                 Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
-                _ => true,
+                Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES") => true,
+                _ => default_on,
             };
         if on {
             tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");

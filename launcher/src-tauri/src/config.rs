@@ -37,6 +37,10 @@ pub struct Paths {
     pub shader_replace: PathBuf,
     /// Extra mods folder (`LARP_MODS_DIR`), searched before `mods` beside vodka.exe.
     pub mods_dir: PathBuf,
+    #[serde(skip_serializing)]
+    pub proton_path: PathBuf,
+    #[serde(skip_serializing)]
+    pub wine_prefix: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -113,10 +117,15 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    pub fsr4_upgrade: bool,
+    pub radv_transfer_queue: bool,
+    pub mouse_raw_thread: bool,
+    pub vkd3d_device_filter: String,
 }
 
 impl Default for LaunchOptions {
     fn default() -> Self {
+        let on_linux = cfg!(target_os = "linux");
         Self {
             console: "series-s".into(),
             resolution: DEFAULT.into(),
@@ -141,7 +150,7 @@ impl Default for LaunchOptions {
             disable_native_mods: false,
             allow_tearing: true,
             vsync: false,
-            async_compute: true,
+            async_compute: !on_linux,
             weather_fix: false,
             gpu_crash_diagnostics: false,
             ds_input: PlayStationInput::Auto,
@@ -150,8 +159,12 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             dstorage_cache_gb: None,
-            use_mfg_unlocker: true,
+            use_mfg_unlocker: !on_linux,
             mfg_unlocker: PathBuf::new(),
+            fsr4_upgrade: false,
+            radv_transfer_queue: on_linux,
+            mouse_raw_thread: !on_linux,
+            vkd3d_device_filter: String::new(),
         }
     }
 }
@@ -395,10 +408,15 @@ fn is_in_source_tree(path: &Path) -> bool {
 
 pub fn writable_dir(path: &Path) -> Result<PathBuf> {
     let path = absolute(path)?;
+    let missing_msg = if cfg!(windows) {
+        "This drive does not exist"
+    } else {
+        "Parent folder does not exist"
+    };
     let parent = path
         .ancestors()
         .find(|dir| dir.exists())
-        .context("This drive does not exist")?;
+        .context(missing_msg)?;
     let resolved = parent.canonicalize()?;
     ensure!(resolved.is_dir(), "{} is a file", parent.display());
     ensure!(
@@ -436,7 +454,9 @@ fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
             );
             ensure!(
                 !name.eq_ignore_ascii_case("vodka-launcher.exe")
-                    && !name.eq_ignore_ascii_case("larp-launcher.exe"),
+                    && !name.eq_ignore_ascii_case("larp-launcher.exe")
+                    && !name.eq_ignore_ascii_case("vodka-launcher")
+                    && !name.eq_ignore_ascii_case("larp-launcher"),
                 LAUNCHER
             );
         }
@@ -495,6 +515,20 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                             .is_some_and(|given| given.eq_ignore_ascii_case(ext))),
                 "Select an existing .{ext} file"
             );
+        }
+        "protonPath" => {
+            if cfg!(target_os = "linux") {
+                ensure!(
+                    path.as_os_str().is_empty()
+                        || (absolute(path)?.is_dir() && path.join("proton").is_file()),
+                    "Select a Proton directory containing the 'proton' launcher script"
+                );
+            }
+        }
+        "winePrefix" => {
+            if cfg!(target_os = "linux") && !path.as_os_str().is_empty() {
+                writable_dir(path)?;
+            }
         }
         _ => anyhow::bail!("Unknown path field"),
     }
@@ -719,6 +753,28 @@ mod tests {
             crate::platform::existing_subdir(Path::new(""), "src"),
             None,
             "an unset directory never resolves against the working directory"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_initial_uses_xdg_cache_and_data_outside_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::initial(dir.path());
+        assert!(
+            !config.paths.cache_dir.starts_with(dir.path()),
+            "cache_dir should default to XDG cache, not config dir: {}",
+            config.paths.cache_dir.display()
+        );
+        assert!(
+            !config.paths.data_dir.starts_with(dir.path()),
+            "data_dir should default to XDG data, not config dir: {}",
+            config.paths.data_dir.display()
+        );
+        assert!(
+            !config.paths.data_dir.ends_with("game/data"),
+            "data_dir must not collide with GTA VI game/data/ttdb assets: {}",
+            config.paths.data_dir.display()
         );
     }
 }

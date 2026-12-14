@@ -5,7 +5,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
-import { launchFields, pathFields, percentageKeys, percentageSlider } from '../src/controls.ts'
+import { launchFields, linuxLaunchFields, pathFields, percentageKeys, percentageSlider } from '../src/controls.ts'
 import { setLanguage, t } from '../src/i18n.ts'
 import {
   actionContexts, bindingChanged, bindingConflicts, bindingDefaults, defaultKeys, resetBinding,
@@ -33,11 +33,13 @@ const definitions = [
 test('each editable launcher, title, path and binding setting has exactly one section', () => {
   const sections = settingsSections(definitions)
   assert.equal(sections.length, 10)
+  const linuxKeys = settingsSections(definitions, ['frame_generation']).flatMap(s => s.keys)
+  for (const key of linuxLaunchFields) assert.equal(linuxKeys.filter(k => k === key).length, 1)
   assert.equal(raw.length, 81)
   assert.deepEqual(sections.find(s => s.id === 'experimental').keys, raw.map(m => m[1]))
   const actions = [...bindings.match(/const ACTION_KEYS:[^=]+= &(\[[^;]+\]);/)[1].matchAll(/"(\w+)"/g)].map(m => m[1])
   const expected = [
-    ...[...launchFields, ...pathFields, ...definitions].map(f => f.key),
+    ...[...launchFields.filter(f => !linuxLaunchFields.includes(f.key)), ...pathFields, ...definitions].map(f => f.key),
     ...actions, ...Object.keys(bindingDefaults),
     'theme', 'palette', 'language', 'uiScale', 'version', 'importSaves', 'driverProfile',
     'rememberWindowState', 'desktopShortcut',

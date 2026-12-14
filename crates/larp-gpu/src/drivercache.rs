@@ -161,6 +161,9 @@ fn is_driver_cache(path: &str) -> bool {
 /// Called before pipeline workers start and from periodic host maintenance.
 /// Publish the pending check before an idle worker can be delayed by compilation.
 pub(crate) fn start() {
+    if crate::host::on_wine() || !larp_shader::emit::host_nvidia() {
+        return;
+    }
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let value = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();

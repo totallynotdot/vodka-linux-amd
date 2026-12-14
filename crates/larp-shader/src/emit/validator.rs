@@ -8,7 +8,9 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
@@ -56,6 +58,7 @@ impl Drop for ComRef {
 }
 
 enum Module {
+    #[cfg(windows)]
     Library(HMODULE),
     #[cfg(test)]
     Mock(fn()),
@@ -64,6 +67,7 @@ enum Module {
 impl Drop for Module {
     fn drop(&mut self) {
         match self {
+            #[cfg(windows)]
             Self::Library(handle) => {
                 // SAFETY: we own the reference returned by LoadLibraryW.
                 unsafe { FreeLibrary(*handle) };
@@ -162,6 +166,13 @@ impl Validator {
     }
 
     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
+    #[cfg(not(windows))]
+    pub fn load(_path: Option<&std::path::Path>) -> Result<Self, String> {
+        Err("dxil.dll validator is only available on Windows".into())
+    }
+
+    /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
+    #[cfg(windows)]
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
         let name: Vec<u16> = path
             .map_or_else(|| "dxil.dll".into(), |p| p.as_os_str().to_owned())

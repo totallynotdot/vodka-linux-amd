@@ -31,6 +31,17 @@ pub(super) struct RunReport {
     pub(super) diagnostics: Diagnostics,
 }
 
+impl RunReport {
+    pub(super) fn exit_code(&self) -> Option<i32> {
+        guest_code(self.diagnostics.fault.first().map_or("", String::as_str))
+            .or_else(|| self.exit.code())
+    }
+
+    pub(super) fn succeeded(&self) -> bool {
+        self.exit.success() && self.exit_code() == Some(0)
+    }
+}
+
 // Reserve the operation without holding the state mutex across setup, I/O
 // or process waits. Early errors and worker completion both release it.
 struct Operation(Runner);
@@ -182,12 +193,12 @@ impl Runner {
                             .outcome(&config.launch.prepare_mode)
                             .1
                     }
-                    Ok(report) if report.exit.success() && report.compatibility_mode => {
+                    Ok(report) if report.succeeded() && report.compatibility_mode => {
                         "Shader translation finished in compatibility mode".into()
                     }
                     Ok(report)
                         if kind == Kind::Shaders
-                            && report.exit.success()
+                            && report.succeeded()
                             && crate::platform::WRAPPED =>
                     {
                         let (failed, message) = report
@@ -198,9 +209,9 @@ impl Runner {
                         message
                     }
                     Ok(report)
-                        if (report.exit.success()
+                        if (report.succeeded()
                             && report.diagnostics.preparation.incomplete())
-                            || (report.exit.code() == Some(1)
+                            || (report.exit_code() == Some(1)
                                 && report.diagnostics.preparation.cache_error) =>
                     {
                         output.status.failed = true;
@@ -210,13 +221,13 @@ impl Runner {
                         }
                         "Shader preparation incomplete".into()
                     }
-                    Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
-                    Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
+                    Ok(report) if report.succeeded() => format!("{} finished", kind.label()),
+                    Ok(report) if kind == Kind::Profile && report.exit_code() == Some(3) => {
                         "NVIDIA shader profile needs no changes".into()
                     }
                     Ok(report) => {
                         output.status.failed = true;
-                        if kind == Kind::Profile && report.exit.code() == Some(2) {
+                        if kind == Kind::Profile && report.exit_code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
                             let (message, startup_error, crash) =
@@ -224,7 +235,7 @@ impl Runner {
                             output.status.startup_error = startup_error;
                             output.status.crash = crash;
                             if let Some(hint) =
-                                report.diagnostics.archive_hint(kind, report.exit.code())
+                                report.diagnostics.archive_hint(kind, report.exit_code())
                             {
                                 output.note(message);
                                 hint.to_owned()
@@ -290,7 +301,7 @@ impl Runner {
             kind == Kind::Play && config.launch.auto_minimize,
         )?;
         if kind == Kind::Profile
-            && report.exit.code() == Some(2)
+            && report.exit_code() == Some(2)
             && !self.active.lock().unwrap().cancelled
         {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
@@ -320,7 +331,7 @@ impl Runner {
         mode: &str,
     ) -> Result<bool> {
         let fallback = kind == Kind::Shaders
-            && !report.exit.success()
+            && !report.succeeded()
             && report.unknown_prepare
             && !self.active.lock().unwrap().cancelled;
         if fallback {

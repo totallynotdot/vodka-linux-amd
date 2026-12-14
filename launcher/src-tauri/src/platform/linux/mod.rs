@@ -10,7 +10,7 @@ pub(crate) use launch::RunningChild;
 mod legacy_config;
 mod paths;
 mod runner;
-pub(crate) use hardware::detect;
+pub(crate) use hardware::{detect, detect_linux_gpus};
 pub(crate) use legacy_config::{accept, candidate, prior, ready};
 pub(crate) use paths::*;
 pub(crate) use runner::*;

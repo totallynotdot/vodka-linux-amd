@@ -357,6 +357,8 @@ pub(crate) struct Module {
     /// ([`Self::note_class_input`]): a check on the bits is integer code, which
     /// [`Self::strict_fp_insts`] does not see.
     class_inputs: Vec<V>,
+    /// Explicit DXIL wave size metadata (e.g. `Some(32)`), if any.
+    wave_size: Option<u32>,
 }
 
 impl Module {
@@ -981,6 +983,11 @@ impl Module {
             }
             _ => false,
         }
+    }
+
+    /// Records explicit wave size metadata (e.g. `Some(32)`) for wave-width-sensitive passes.
+    pub fn set_wave_size(&mut self, wave_size: Option<u32>) {
+        self.wave_size = wave_size;
     }
 
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct

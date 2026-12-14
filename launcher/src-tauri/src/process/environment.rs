@@ -198,6 +198,19 @@ pub(super) fn build(
     };
     child.env("LARP_SHADER_REPLACE", dir);
     let launch = &config.launch;
+    #[cfg(target_os = "linux")]
+    {
+        child.env("PROTON_FSR4_UPGRADE", if launch.fsr4_upgrade { "1" } else { "0" });
+        let mut radv: Vec<_> = ctx.inherited("RADV_EXPERIMENTAL")
+            .and_then(|s| s.to_str()).unwrap_or("").split(',')
+            .filter(|s| !s.is_empty() && *s != "transfer_queue").map(str::to_owned).collect();
+        if launch.radv_transfer_queue { radv.push("transfer_queue".into()); }
+        child.env("RADV_EXPERIMENTAL", radv.join(","));
+        child.env(RAW_MOUSE_THREAD, if launch.mouse_raw_thread { "1" } else { "0" });
+        if !launch.vkd3d_device_filter.trim().is_empty() {
+            child.env("VKD3D_FILTER_DEVICE_NAME", launch.vkd3d_device_filter.trim());
+        }
+    }
     if kind == Kind::Shaders {
         // Match the screen effects selected during play without requiring a writable profile.
         if paths.data_dir.is_absolute() {

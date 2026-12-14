@@ -18,11 +18,12 @@ use windows_sys::Win32::Foundation::{
     HANDLE, INVALID_HANDLE_VALUE, SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
+    MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -63,6 +64,100 @@ fn register_block(
     // holding this same lock.
     registry.insert(user, layout);
     true
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Reservation {
+    size: usize,
+    seq: u64,
+}
+
+static RESERVATIONS: LazyLock<Mutex<BTreeMap<usize, Reservation>>> = LazyLock::new(Default::default);
+static NEXT_RESERVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn reservations() -> MutexGuard<'static, BTreeMap<usize, Reservation>> {
+    RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn record_reservation(base: usize, size: usize) {
+    let seq = NEXT_RESERVATION.fetch_add(1, Ordering::Relaxed);
+    reservations().insert(base, Reservation { size, seq });
+}
+
+fn committed_private(res: &mut BTreeMap<usize, usize>) -> Option<usize> {
+    let mut total = 0usize;
+    let mut complete = true;
+    res.retain(|&base, &mut size| {
+        let end = base.saturating_add(size);
+        let mut at = base;
+        let mut committed = 0usize;
+        while at < end {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries our own address space into `info`.
+            let known = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+            if !known || info.RegionSize == 0 {
+                complete = false;
+                break;
+            }
+            if info.State == MEM_FREE || info.AllocationBase as usize != base {
+                return false;
+            }
+            let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+            if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
+                committed += next - at;
+            }
+            at = next;
+        }
+        total += committed;
+        true
+    });
+    complete.then_some(total)
+}
+
+fn title_used() -> Option<usize> {
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, used)) = *last
+        && at.elapsed() < Duration::from_millis(250)
+    {
+        return Some(used);
+    }
+    let recorded: Vec<(usize, Reservation)> = reservations().iter().map(|(&b, &e)| (b, e)).collect();
+    let mut walked: BTreeMap<usize, usize> = recorded.iter().map(|&(b, e)| (b, e.size)).collect();
+    let private = committed_private(&mut walked);
+    if walked.len() < recorded.len() {
+        let mut live = reservations();
+        for (base, entry) in &recorded {
+            if !walked.contains_key(base) && live.get(base) == Some(entry) {
+                live.remove(base);
+            }
+        }
+    }
+    let Some(private) = private else {
+        return last.map(|(_, used)| used);
+    };
+    let used = private + HEAP_BYTES.load(Ordering::Relaxed) + PHYSICAL_BYTES.load(Ordering::Relaxed);
+    *last = Some((Instant::now(), used));
+    Some(used)
+}
+
+/// `LARP_TITLE_MEMORY=title`: tell the title its own memory usage instead of
+/// whole-process commit (which includes VODKA + pipeline compiler caches).
+/// Defaults to `title` under Wine/Proton or when `LARP_TITLE_MEMORY=title`.
+pub fn report_title_memory() -> bool {
+    static TITLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TITLE.get_or_init(|| {
+        let title = match std::env::var("LARP_TITLE_MEMORY").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("title" | "1" | "on" | "true") => true,
+            Some("process" | "0" | "off" | "false") => false,
+            _ => larp_gpu::on_wine(),
+        };
+        tracing::info!(title, "title memory: what the title is told it uses (LARP_TITLE_MEMORY=title|process)");
+        title
+    })
 }
 
 // Console additions to the host's flags.
@@ -290,6 +385,9 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc: placed by the host"
         );
     }
+    if constrained && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        record_reservation(at as usize, size);
+    }
     larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
     if on_demand {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
@@ -464,6 +562,7 @@ fn alloc_default(
         unsafe { dealloc(block, layout) };
         return std::ptr::null_mut();
     }
+    HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
     user.cast()
 }
 
@@ -484,6 +583,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         tracing::warn!("xmem: ignoring free of unknown block {address:p}");
         return;
     };
+    HEAP_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
     // SAFETY: removing the live entry claims this allocation exactly once.
     unsafe { dealloc(address.cast::<u8>().sub(layout.align()), layout) };
 }
@@ -856,6 +956,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
     }
+    PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     1
 }
 
@@ -870,10 +971,14 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         return 0;
     }
     let mut physical = physical();
+    let mut freed = 0usize;
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        if physical.pages.remove(&unsafe { *pages.add(i) }).is_some() {
+            freed += PAGE;
+        }
     }
+    PHYSICAL_BYTES.fetch_sub(freed, Ordering::Relaxed);
     1
 }
 
@@ -1639,9 +1744,10 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = larp_gpu::console::current().title_memory();
+    let own = report_title_memory().then(title_used).flatten();
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: own.unwrap_or(counters.PagefileUsage),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };

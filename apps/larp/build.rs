@@ -99,6 +99,24 @@ fn dxc() -> PathBuf {
             return newest;
         }
     }
+    #[cfg(unix)]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let share = PathBuf::from(home).join(".local").join("share");
+            let mut found: Vec<PathBuf> = std::fs::read_dir(&share)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("dxc")))
+                .map(|dir| dir.path().join("bin").join("dxc"))
+                .filter(|exe| exe.is_file())
+                .collect();
+            found.sort();
+            if let Some(newest) = found.pop() {
+                return newest;
+            }
+        }
+    }
     "dxc".into()
 }
 

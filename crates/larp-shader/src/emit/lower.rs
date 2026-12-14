@@ -2068,9 +2068,18 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
-                    v.src.clone()
+                    let reads_dst = matches!(
+                        name,
+                        "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
+                    ) || name.starts_with("v_dot");
+                    let mut ops = v.src.clone();
+                    if reads_dst && let Some(dst) = v.dst {
+                        ops.push(dst);
+                    }
+                    ops
                 }
                 _ => continue,
             };
@@ -2085,9 +2094,13 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                     !read.is_empty() && read.iter().all(|x| same.contains(x))
                 }
                 // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                Operand::Scalar { code, dwords } if code != NULL => {
+                    (code..code.saturating_add(dwords)).all(|c| {
+                        inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                    })
                 }
+                // VCCZ/EXECZ/SCC/LDS_DIRECT and interpolation attributes are not lane-uniform.
+                Operand::Const(251..=254) | Operand::Attr { .. } => false,
                 _ => true,
             });
             if alike {
@@ -3380,11 +3393,14 @@ pub fn host_uses_wave32() -> bool {
     if LANE_PAIRS.get() {
         return false;
     }
+    if FORCED_WAVE32.get() {
+        return true;
+    }
     #[cfg(test)]
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
     }
-    FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
 thread_local! {
@@ -3669,18 +3685,28 @@ impl<'a> Lower<'a> {
             s.flags |= flags::EARLY_DEPTH;
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
-        if matches!(x.native.stage, HwStage::Cs) && coherent_views_enabled() {
-            let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-            let memory = |i: &Inst| matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. });
-            s.coherent_views = insts().any(|i| i.name() == "s_barrier")
-                && insts().any(|i| memory(i) && i.name().contains("load"))
-                && insts().any(|i| memory(i) && (i.name().contains("store") || i.name().contains("atomic")));
-        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        // A compute program whose threads hand each other data through memory across its group
+        // barriers (writes and reads of views, `s_barrier`): mark its UAVs globally coherent.
+        // The console runs a group on one CU (shared vector cache); an AMD RDNA host runs it
+        // on a WGP (two CUs with separate caches), where a read after the barrier can observe
+        // stale bytes rewritten by the other CU (tearing NPC/Jason mouths in `0aa7934094794dbf`,
+        // #1119). `LARP_COHERENT_VIEWS=0` disables.
+        if matches!(x.native.stage, HwStage::Cs)
+            && writes_uavs
+            && insts().any(|i| i.name() == "s_barrier")
+            && insts().any(|i| {
+                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+                    && i.name().contains("load")
+            })
+            && coherent_views_enabled()
+        {
+            s.coherent_views = true;
+        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -3913,6 +3939,30 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            } else if host_is_amd()
+                && !x.native.wave64
+                && group >= 32
+                && group.is_multiple_of(32)
+                && {
+                    static MIN_VGPRS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+                    let min_vgprs = *MIN_VGPRS.get_or_init(|| {
+                        let enabled = std::env::var_os("LARP_NATIVE_WAVE32")
+                            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+                        if !enabled {
+                            return None;
+                        }
+                        let thresh = std::env::var("LARP_NATIVE_WAVE32_VGPRS")
+                            .ok()
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .unwrap_or(32);
+                        Some(thresh)
+                    });
+                    min_vgprs.is_some_and(|thresh| u32::from(x.native.vgprs) >= thresh)
+                }
+            {
+                // Preserve native Wave32 metadata for high-VGPR console Wave32 compute shaders on
+                // AMD RDNA (RX 9070 XT) so RADV/ACO does not collapse occupancy into Wave64.
+                s.wave_size = Some(32);
             }
         }
         let mut no_barrier = HashSet::new();
@@ -4680,6 +4730,24 @@ impl<'a> Lower<'a> {
         let (fa, fb) = (wide(self, a), wide(self, b));
         let f = self.s.m.bin(c, Bin::Add, fa, fb);
         self.f16_narrow(f, "wave_sum_f16", false)
+    }
+
+    /// A store through the typed UAV handle `h` that writes nothing (to the last index there
+    /// is, past every view: the host drops it), so the handle counts as written as well as
+    /// read. dxil-spirv declares a heap UAV handle only read as a view of its own marked
+    /// NonWritable, and Mesa then takes its loads as free to reorder and cache: RADV leaves
+    /// them in the CU's cache across a group barrier, and they miss what the group's waves on
+    /// the WGP's other CU wrote through the handles that store (`Shader::coherent_views`).
+    fn written_too(&mut self, c: usize, h: V, float: bool) {
+        let iu = self.s.m.undef(self.s.t.i32);
+        let past = self.s.m.i32(u32::MAX);
+        let zero = self.s.m.i32(0);
+        let zero = if float { self.as_float(zero) } else { zero };
+        let mask = self.s.m.i8(0xF);
+        let void = self.s.t.void;
+        let name = if float { "bufferStore.f32" } else { "bufferStore.i32" };
+        self.s
+            .op(c, name, Attr::NoUnwind, void, 69, &[h, past, iu, zero, zero, zero, zero, mask]);
     }
 
     /// `WaveActiveSum` of 16-bit floats (`x`: each lane's term in its low half, +0 in the
@@ -6720,6 +6788,10 @@ impl<'a> Lower<'a> {
     /// `r > k ? k : r` into `minNum` (`FMNMX`) and swallowing NaN.
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let r = self.unary(22, a);
+        // Native RDNA hardware `v_fract_f32` never returns 1.0 for tiny negative inputs.
+        if self.fast_fp() && host_is_amd() && below_one == f32::from_bits(0x3F7F_FFFF) {
+            return r;
+        }
         let c = self.cur;
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
@@ -13343,11 +13415,14 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((rows, banks)) = masks {
-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // Row (16 lanes, 0..3 across the 64-lane console wave) and bank
+            // (4 lanes of a row) write masks. Must use `console_lane()` so
+            // lanes 32..63 on wave32 test row_mask bits 2..3 instead of 0..1.
+            let clane = self.console_lane();
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let ri = self.s.m.bin(c, Bin::LShr, clane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
-            let bi = self.s.m.bin(c, Bin::LShr, lane, two);
+            let bi = self.s.m.bin(c, Bin::LShr, clane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
             let (rm, bm) = (k(self, u32::from(rows)), k(self, u32::from(banks)));
             let rb = self.s.m.bin(c, Bin::LShr, rm, ri);
@@ -17478,17 +17553,25 @@ impl<'a> Lower<'a> {
                 let h = self.handle(site, src, false, (10 | u, kind))?;
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-                self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
+                let r = self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu]);
+                if uav && self.s.coherent_views {
+                    self.written_too(c, h, false);
+                }
+                r
             } else {
                 let h = self.handle(site, src, false, (10 | u, 0x409))?;
-                self.s.op(
+                let r = self.s.op(
                     c,
                     "bufferLoad.f32",
                     Attr::ReadOnly,
                     self.s.t.res_ret,
                     68,
                     &[h, index, iu],
-                )
+                );
+                if uav && self.s.coherent_views {
+                    self.written_too(c, h, true);
+                }
+                r
             }
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
@@ -19254,6 +19337,36 @@ pub(super) mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn half_add_bytecode_reaches_final_dxil() {
+        // Decode and lower GFX10 bytecode through the compute path, then inspect its final DXIL.
+        let dxil = emit_image_load_cs(&[vop2(0x32, 0, 1, 256 + 2)]);
+        let names = dxil_names(&dxil);
+        assert!(names.iter().any(|n| n == "dx.op.legacyF16ToF32"), "{names:?}");
+        assert!(dxil.windows(4).any(|bytes| bytes == b"DXIL"), "missing DXIL part");
+    }
+
+    #[test]
+    fn same_round_cross_lane_dependency_reaches_final_dxil() {
+        // Decode and lower a real GFX10 instruction sequence: lanes produce a value, lane 0
+        // reads it across the wave, then every lane consumes that cross-lane value.
+        let mut body = vec![vop2(0x03, 6, 3, 256 + 5)]; // v_add_f32 v6, v5, v3
+        body.extend_from_slice(&vop3(0x360, 2, 256 + 6, 128, 0)); // v_readlane_b32 s2, v6, 0
+        body.push(vop2(0x03, 0, 6, 2)); // v_add_f32 v0, v6, s2
+
+        let dxil = emit_image_load_cs(&body);
+        let names = dxil_names(&dxil);
+        assert!(
+            names.iter().any(|name| name == "dx.op.waveReadLaneAt.i32"),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name == "dx.op.rawBufferStore.i32"),
+            "{names:?}"
+        );
+        assert!(dxil.windows(4).any(|bytes| bytes == b"DXIL"), "missing DXIL part");
     }
 }
 

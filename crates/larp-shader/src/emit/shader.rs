@@ -1046,6 +1046,7 @@ impl Shader {
                 }
             }
         }
+        self.m.set_wave_size(self.wave_size);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);

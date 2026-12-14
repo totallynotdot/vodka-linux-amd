@@ -75,12 +75,12 @@ pub(super) fn diagnose_exit(
             );
         }
     }
-    let code = guest_code(&tail).or_else(|| report.exit.code());
+    let code = guest_code(&tail).or_else(|| report.exit_code());
     let diagnostics = &report.diagnostics;
     // Keep the original diagnosis in launcher.log even when the UI offers recovery.
     let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
     let startup = diagnostics.startup_error(kind, code, &tail);
-    let crash = (kind == Kind::Play && !report.exit.success())
+    let crash = (kind == Kind::Play && !report.succeeded())
         .then(|| crash::classify(code, diagnostics, &tail, startup, vendor));
     (message, startup, crash)
 }
@@ -378,7 +378,7 @@ pub(super) fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
     }
 }
 
-fn guest_code(tail: &str) -> Option<i32> {
+pub(super) fn guest_code(tail: &str) -> Option<i32> {
     if !crate::platform::WRAPPED {
         return None;
     }

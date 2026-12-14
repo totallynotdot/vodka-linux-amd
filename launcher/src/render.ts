@@ -534,6 +534,9 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
+  } else if (field.control === 'text') {
+    controlHtml = `<input id="${id}" class="input" type="text" data-option="${esc(field.key)}"
+      value="${esc(val ?? '')}" placeholder="${esc(t(field.placeholder ?? ''))}"${dim.disabled ? ' disabled' : ''}>`
   } else if (field.control === 'toggle') {
     controlHtml = renderSwitch('option', field.key, field.label, Boolean(val), dim.disabled)
   } else {
