@@ -7226,6 +7226,14 @@ impl Module {
     /// Rewrites linear 176-byte interval scan loops (`[start, start + len)`
     /// covering `tid`) into a 32-lane wave-cooperative scan.
     fn rewrite_interval_scan_loops(&mut self) -> bool {
+        // Hardcodes 32-lane `ballot.x` and stride 32: on AMD Wave64 hosts, lanes 32..63
+        // live in `ballot.y` and divergent wave entry silently drops hits unless the
+        // shader explicitly executes at WaveSize(32).
+        if (crate::emit::host_max_wave() > 32 && self.wave_size != Some(32))
+            || self.wave_size == Some(64)
+        {
+            return false;
+        }
         if self.blocks.len() < 5
             || !self
                 .funcs

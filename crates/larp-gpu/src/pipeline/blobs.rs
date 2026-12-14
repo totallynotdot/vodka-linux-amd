@@ -75,8 +75,28 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 /// the process, which the host takes no other run's pipelines with
 /// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
 /// made for ([`vkd3d_host`]).
+/// Whether compiled pipelines are kept on disk and loaded from there
+/// (`LARP_PIPELINE_BLOBS=0` turns that off for debugging RADV blob cache issues).
+fn blobs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_PIPELINE_BLOBS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
+        if !on {
+            tracing::info!("pipeline blobs: off (LARP_PIPELINE_BLOBS=0), every pipeline is made anew");
+        }
+        on
+    })
+}
+
 fn entries() -> Option<&'static Path> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
+    if !blobs_on() {
+        return None;
+    }
     let dir = DIR.get()?;
     Some(
         ENTRIES
@@ -195,7 +215,7 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
 pub(crate) fn prepare_host() {
-    if DIR.get().is_none() || !crate::host::on_wine() {
+    if DIR.get().is_none() || !blobs_on() || !crate::host::on_wine() {
         return;
     }
     let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
@@ -800,7 +820,7 @@ pub(super) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    if DIR.get().is_none() {
+    if DIR.get().is_none() || !blobs_on() {
         return Ok(pso);
     }
     let asked = Instant::now();

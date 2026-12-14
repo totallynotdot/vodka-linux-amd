@@ -74,7 +74,7 @@
 //! steps aside meanwhile, and DLSS does not take over.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1074,6 +1074,158 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// The first generated picture of the title's last frame until the card has made it.
+    anchor: Option<(u64, Instant)>,
+    /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
+    mid: Midframe,
+}
+
+static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
+static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+/// Single-queue GPU-work-midpoint pacing for 2x FG (`LARP_FG_MIDFRAME`).
+/// Defaults to ON under Wine/Proton (where Mesa RADV exposes a single graphics queue).
+fn midframe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_FG_MIDFRAME").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => crate::host::on_wine(),
+    })
+}
+
+fn pace_from_made() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+}
+
+fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
+    let slot = interval / (each.max(1) + 1);
+    let margin = Duration::from_millis(1).min(slot / 4);
+    slot.saturating_sub(margin)
+}
+
+struct Midframe {
+    prev_lists: f64,
+    split_frac: f64,
+    observe: VecDeque<(u64, bool, bool)>,
+    last_gpu_gen: Option<Instant>,
+    last_gpu_kept: Option<Instant>,
+    last_dt_gen_to_kept: Option<(f64, bool)>,
+}
+
+impl Midframe {
+    fn new() -> Self {
+        Self {
+            prev_lists: 0.0,
+            split_frac: 0.50,
+            observe: VecDeque::new(),
+            last_gpu_gen: None,
+            last_gpu_kept: None,
+            last_dt_gen_to_kept: None,
+        }
+    }
+
+    fn arm_for_next_frame(&mut self, prev: usize, each: u32) -> usize {
+        if prev > 0 {
+            self.prev_lists = if self.prev_lists == 0.0 {
+                prev as f64
+            } else {
+                self.prev_lists * 0.85 + prev as f64 * 0.15
+            };
+        }
+        if each == 1 && self.prev_lists >= 4.0 {
+            (self.prev_lists * self.split_frac).round().clamp(1.0, self.prev_lists) as usize
+        } else {
+            0
+        }
+    }
+
+    fn push_observe(&mut self, fence: u64, is_gen: bool, injected: bool) {
+        if self.observe.len() >= 12 {
+            self.observe.pop_front();
+        }
+        self.observe.push_back((fence, is_gen, injected));
+    }
+
+    fn record_gpu_completion(&mut self, now: Instant, is_gen: bool, injected: bool) {
+        if is_gen {
+            if let Some(t_kept) = self.last_gpu_kept {
+                let dt2 = now.saturating_duration_since(t_kept).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&dt2)
+                    && let Some((dt1, was_injected)) = self.last_dt_gen_to_kept.take()
+                    && was_injected
+                {
+                    let total = dt1 + dt2;
+                    if (4.0..=150.0).contains(&total) {
+                        let ratio = dt1 / total;
+                        let err = (ratio - 0.50).clamp(-0.20, 0.20);
+                        self.split_frac = (self.split_frac - 0.10 * err).clamp(0.10, 0.90);
+                    }
+                }
+            }
+            self.last_gpu_gen = Some(now);
+        } else {
+            if let Some(t_gen) = self.last_gpu_gen {
+                let dt1 = now.saturating_duration_since(t_gen).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&dt1) {
+                    self.last_dt_gen_to_kept = Some((dt1, injected));
+                }
+            }
+            self.last_gpu_kept = Some(now);
+        }
+    }
+
+    fn drain_completed(&mut self, fence: &ID3D12Fence) {
+        // SAFETY: our fence.
+        let done = unsafe { fence.GetCompletedValue() };
+        let now = Instant::now();
+        while let Some(&(val, is_gen, injected)) = self.observe.front() {
+            if done < val {
+                break;
+            }
+            self.observe.pop_front();
+            self.record_gpu_completion(now, is_gen, injected);
+        }
+    }
+}
+
+impl Drop for Presenting {
+    fn drop(&mut self) {
+        MIDFRAME_TARGET.store(0, Release);
+    }
+}
+
+/// Called right after `n_lists` command lists are sent to `GRAPHICS` (no `Host` lock held).
+pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
+    if !midframe_on() || n_lists == 0 {
+        return;
+    }
+    let total = MIDFRAME_LISTS.fetch_add(n_lists, Relaxed) + n_lists;
+    let target = MIDFRAME_TARGET.load(Acquire);
+    if target == 0 || total < target {
+        return;
+    }
+    let mut presenting = held(&PRESENTING);
+    let Some(p) = presenting.as_mut() else {
+        MIDFRAME_TARGET.store(0, Release);
+        return;
+    };
+    let target = MIDFRAME_TARGET.load(Acquire);
+    if target == 0 || total < target {
+        return;
+    }
+    MIDFRAME_TARGET.store(0, Release);
+    if let Some((_, shown)) = p.waiting.pop_front() {
+        p.anchor = None;
+        let before = p.sent;
+        p.show(host, shown);
+        if p.sent > before {
+            p.mid.push_observe(p.sent, false, true);
+        }
+        drop(presenting);
+        WAITING.notify_one();
+    }
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1108,6 +1260,8 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            anchor: None,
+            mid: Midframe::new(),
         })
     }
 
@@ -1691,8 +1845,20 @@ pub(crate) fn present(
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
+    // even steps of its frame time (or GPU midpoint under single-queue RADV).
+    let before = p.sent;
     p.show(host, Shown::Generated(0));
+    if midframe_on() {
+        let prev = MIDFRAME_LISTS.swap(0, Relaxed);
+        let target = p.mid.arm_for_next_frame(prev, each);
+        if p.sent > before {
+            p.mid.push_observe(p.sent, true, false);
+            MIDFRAME_TARGET.store(target, Release);
+        } else {
+            MIDFRAME_TARGET.store(0, Release);
+        }
+    }
+    p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
@@ -2231,10 +2397,13 @@ pub(crate) fn before_resize() {
         p.warp_field = None;
         p.field_refused = false;
     }
+    MIDFRAME_TARGET.store(0, Release);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
+    p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
+    p.anchor = None;
     p.anew = true;
     p.earlier = None;
     p.wait();
@@ -2246,19 +2415,75 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        if let Some(p) = presenting.as_mut()
+            && midframe_on()
+        {
+            p.mid.drain_completed(&p.fence);
+        }
+        if let Some(p) = presenting.as_mut()
+            && let Some((value, since)) = p.anchor
+        {
+            // SAFETY: our fence.
+            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let took = since.elapsed();
+            let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+            let most = anchor_wait_cap(p.interval, each);
+            let mid_armed = midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
+            if made || (!mid_armed && took >= most) {
+                p.anchor = None;
+                if mid_armed {
+                    let step = p.interval / (each + 1);
+                    if took < step / 2 {
+                        MIDFRAME_TARGET.store(0, Release);
+                        for (at, _) in p.waiting.iter_mut() {
+                            *at += took;
+                        }
+                    } else {
+                        let safety = since + p.interval.mul_f32(1.5);
+                        for (at, _) in p.waiting.iter_mut() {
+                            *at = safety;
+                        }
+                    }
+                } else {
+                    let shift = took.min(most);
+                    for (at, _) in p.waiting.iter_mut() {
+                        *at += shift;
+                    }
+                }
+            } else {
+                presenting = WAITING
+                    .wait_timeout(presenting, Duration::from_micros(500))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+        }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        let observing = midframe_on() && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
         presenting = match due {
+            None if observing => WAITING
+                .wait_timeout(presenting, Duration::from_micros(500))
+                .unwrap_or_else(|e| e.into_inner())
+                .0,
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let wait = if observing { (at - now).min(Duration::from_micros(500)) } else { at - now };
+                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((_, shown)) = p.waiting.pop_front()
                     {
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                        let before = p.sent;
                         p.show(host, shown);
+                        if midframe_on() {
+                            MIDFRAME_TARGET.store(0, Release);
+                            if p.sent > before {
+                                p.mid.push_observe(p.sent, false, false);
+                            }
+                        }
                     }
                     presenting
                 }

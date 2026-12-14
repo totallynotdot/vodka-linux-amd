@@ -10,7 +10,7 @@ import { vendor } from '../src/runtimePlan.ts'
 const src = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu',
-  'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
+  'upscalerOptions', 'frameGeneratorOptions', 'isAmdGpu', 'isLinuxHost', 'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
 ]
 const variables = ['TITLE_CASE', 'hardwarePending']
 const parts = src.statements.filter(node =>
@@ -29,7 +29,7 @@ function launcher(hardware, saved) {
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
     segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
-    vendor, hardware,
+    vendor, hardware, protons: [],
     flushSettingWrites(message) {
       state.flashes.push(message)
       state.batch = { ...state.pendingSettingWrites }
@@ -51,7 +51,10 @@ function detecting(tab, saved) {
   const probe = Promise.withResolvers()
   Object.assign(app, {
     tab, probe, config: { paths: { dataDir: 'A' }, launch: {} }, savingCount: 0,
-    invoke(command) { assert.equal(command, 'hardware_info'); return probe.promise },
+    invoke(command) {
+      if (command === 'list_protons') return Promise.resolve([])
+      assert.equal(command, 'hardware_info'); return probe.promise
+    },
     updateChrome() {}, updateFactsBar() {}, el() {},
     updateQuickGraphics() { app.html = app.renderQuickGraphicsInner() },
     drawSettingsTabContent() { app.html = app.renderTitleSettingRow(app.definitions.get('frame_generator')) },
@@ -60,7 +63,7 @@ function detecting(tab, saved) {
     },
     icons: {}, friendlyDescriptions: {}, esc: String, tx: String, isTitleModified: () => true,
     displayChoice: app.settingValue, renderResolutionSelectHtml: () => '', renderUpscalerModeSelectHtml: () => '',
-    renderXessBannerOnPlay: () => '', renderMfgBannerOnPlay: () => '',
+    renderXessBannerOnPlay: () => '', renderMfgBannerOnPlay: () => '', renderFsrBannerOnPlay: () => '',
   })
   if (tab === 'Play') app.updateQuickGraphics()
   else app.drawSettingsTabContent()

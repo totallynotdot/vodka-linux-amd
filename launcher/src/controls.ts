@@ -62,9 +62,23 @@ export const pathFields: PathFieldMeta[] = [
     advanced: true,
     help: 'Leave blank to use bundled shader-replace/',
   },
+  {
+    key: 'protonPath',
+    label: 'Proton Compatibility Tool',
+    shortLabel: 'Proton',
+    optional: true,
+    help: 'GE-Proton11-16+ folder containing the proton script (auto-detected if blank)',
+  },
+  {
+    key: 'winePrefix',
+    label: 'Proton Wine Prefix',
+    shortLabel: 'Prefix',
+    optional: true,
+    help: 'Wine prefix directory for umu-run / Proton (auto-detected if blank)',
+  },
 ]
 
-export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'decimal' | 'dll'
+export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'decimal' | 'text' | 'dll'
 
 export interface LaunchFieldMeta {
   key: keyof LaunchOptions
@@ -220,7 +234,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
-    description: 'Can improve smoothness. Turn off if your graphics driver crashes.',
+    description: 'Runs compute workloads on a dedicated D3D12 compute queue. Defaults Off on AMD / Linux RADV to avoid DCC/HTILE transition hazards; opt in only for testing.',
     control: 'toggle',
   },
   {
@@ -331,6 +345,31 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'Vice City Pack',
     description: 'Enable if you own this pack.',
     control: 'toggle',
+  },
+  {
+    key: 'fsr4Upgrade',
+    label: 'Proton FSR 4 Upgrade (RDNA 4)',
+    description: 'Sets PROTON_FSR4_UPGRADE=1 so GE-Proton automatically upgrades FSR 3.1 to native FP8 FSR 4 on Radeon RX 9000-series GPUs.',
+    control: 'toggle',
+  },
+  {
+    key: 'radvTransferQueue',
+    label: 'RADV Transfer Queue (SDMA)',
+    description: 'Sets RADV_EXPERIMENTAL=transfer_queue for dedicated SDMA async texture/geometry copies on Mesa RADV.',
+    control: 'toggle',
+  },
+  {
+    key: 'mouseRawThread',
+    label: 'Dedicated Raw Mouse Input Thread',
+    description: 'Keep Off under Linux Wayland/XWayland to prevent dropped raw mouse input events (LARP_MOUSE_RAW_THREAD=0).',
+    control: 'toggle',
+  },
+  {
+    key: 'vkd3dDeviceFilter',
+    label: 'VKD3D Device Filter',
+    description: 'Pins vkd3d-proton to your discrete GPU (VKD3D_FILTER_DEVICE_NAME) so integrated graphics are skipped.',
+    control: 'text',
+    placeholder: 'Auto (e.g. AMD Radeon RX 9070 XT)',
   },
 ]
 
@@ -505,6 +544,8 @@ export const upscalingTabFields: string[] = [
 /** Game & everyday paths tab (launch preference + core user directories). */
 export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
+export const linuxLaunchFields: string[] = ['fsr4Upgrade', 'radvTransferQueue', 'vkd3dDeviceFilter', 'mouseRawThread']
+export const linuxPathKeys: (keyof Paths)[] = ['protonPath', 'winePrefix']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
@@ -672,7 +713,7 @@ export const runtimeHighlights: Record<string, string> = {
   dlss: 'RTX Upscaling',
   'dlss-rr': 'RTX Ray Reconstruction',
   'dlss-int8': 'RTX 20/30 INT8 Acceleration',
-  fsr: 'Universal FSR',
+  fsr: 'AMD FSR 4 / 3.1 + FG',
   xess: 'Intel XeSS SR + FG',
   streamline: 'DLSS Frame Gen + Reflex',
   mfg: 'RTX 20/30/40 DLSS FG Unlocker',

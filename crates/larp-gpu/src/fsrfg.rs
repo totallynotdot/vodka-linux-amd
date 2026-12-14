@@ -340,13 +340,26 @@ impl Context {
             max_render: render,
             format: ffx::surface_format(format),
         };
-        let mut handle: ffx::Context = std::ptr::null_mut();
-        // SAFETY: a chain of descriptions that live until the call returns;
-        // no allocation callbacks.
-        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
-        if result != OK || handle.is_null() {
-            return Err(format!("the context could not be made (FidelityFX {result})"));
-        }
+        let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
+        let requested = std::env::var("LARP_FSR_FG_VERSION").ok();
+        let pinned = resolve_fg_version_override(requested.as_deref(), &offered);
+        let mut handle = create_fg_context_with_fallback(pinned.as_ref(), &offered, |override_id| {
+            let mut ov = override_id.map(|id| ffx::OverrideVersion {
+                header: Header::new(ffx::OVERRIDE_VERSION),
+                version: id,
+            });
+            backend.header.next = ov.as_mut().map_or(std::ptr::null_mut(), |o| &mut o.header);
+            let mut h: ffx::Context = std::ptr::null_mut();
+            // SAFETY: a chain of descriptions that live until the call returns;
+            // no allocation callbacks.
+            let result = unsafe { (api.create)(&mut h, &mut desc.header, std::ptr::null()) };
+            backend.header.next = std::ptr::null_mut();
+            if result != OK || h.is_null() {
+                Err(format!("the context could not be made (FidelityFX {result})"))
+            } else {
+                Ok(h)
+            }
+        })?;
         let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
@@ -484,5 +497,109 @@ mod tests {
         // A depth or motion vector texture smaller than the part used.
         assert!(unfit_frame(size, render, size, render, [1280, 720], render, size, size).is_some());
         assert!(unfit_frame(size, render, size, render, render, [1712, 720], size, size).is_some());
+    }
+}
+
+fn parse_version_tuple(name: &str) -> Vec<u32> {
+    name.trim()
+        .split('.')
+        .map(|part| part.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().unwrap_or(0))
+        .collect()
+}
+
+fn version_matches(requested: &str, offered: &str) -> bool {
+    let req = requested.trim();
+    let off = offered.trim();
+    if req.is_empty() {
+        return false;
+    }
+    off.eq_ignore_ascii_case(req)
+        || (off.len() > req.len()
+            && off.get(..req.len()).is_some_and(|p| p.eq_ignore_ascii_case(req))
+            && off.as_bytes().get(req.len()) == Some(&b'.'))
+}
+
+fn resolve_fg_version_override(requested: Option<&str>, offered: &[(u64, String)]) -> Option<(u64, String)> {
+    let req = requested.map(str::trim).filter(|s| !s.is_empty())?;
+    let best = offered
+        .iter()
+        .filter(|(_, name)| version_matches(req, name))
+        .max_by(|(_, a), (_, b)| parse_version_tuple(a).cmp(&parse_version_tuple(b)))
+        .cloned();
+    if let Some((id, name)) = best {
+        tracing::info!(requested = req, selected = %name, id, "FSR frame generation: LARP_FSR_FG_VERSION selected provider");
+        Some((id, name))
+    } else {
+        let list = offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
+        tracing::warn!(
+            requested = req,
+            offered = %list,
+            "FSR frame generation: LARP_FSR_FG_VERSION matched no offered provider; using runtime default"
+        );
+        None
+    }
+}
+
+fn fallback_fg_providers(offered: &[(u64, String)]) -> Vec<(u64, String)> {
+    if offered.len() <= 1 {
+        return Vec::new();
+    }
+    let mut sorted = offered.to_vec();
+    sorted.sort_by(|(_, a), (_, b)| parse_version_tuple(b).cmp(&parse_version_tuple(a)));
+    sorted.into_iter().skip(1).collect()
+}
+
+fn create_fg_context_with_fallback<T, F>(
+    pinned: Option<&(u64, String)>,
+    offered: &[(u64, String)],
+    mut try_create: F,
+) -> Result<T, String>
+where
+    F: FnMut(Option<u64>) -> Result<T, String>,
+{
+    if let Some((id, name)) = pinned {
+        match try_create(Some(*id)) {
+            Ok(ctx) => return Ok(ctx),
+            Err(err) => {
+                tracing::warn!(
+                    provider = %name,
+                    id,
+                    %err,
+                    "FSR frame generation: pinned LARP_FSR_FG_VERSION provider failed; retrying unpinned"
+                );
+                return try_create(None);
+            }
+        }
+    }
+    match try_create(None) {
+        Ok(ctx) => Ok(ctx),
+        Err(first_err) => {
+            let fallbacks = fallback_fg_providers(offered);
+            if fallbacks.is_empty() {
+                return Err(first_err);
+            }
+            tracing::warn!(
+                err = %first_err,
+                "FSR frame generation: default provider failed context creation; trying older offered providers"
+            );
+            let mut last_err = first_err;
+            for (id, name) in fallbacks {
+                match try_create(Some(id)) {
+                    Ok(ctx) => {
+                        tracing::info!(
+                            provider = %name,
+                            id,
+                            "FSR frame generation: fallback provider succeeded"
+                        );
+                        return Ok(ctx);
+                    }
+                    Err(err) => {
+                        tracing::warn!(provider = %name, id, %err, "FSR frame generation: fallback provider failed");
+                        last_err = err;
+                    }
+                }
+            }
+            Err(last_err)
+        }
     }
 }

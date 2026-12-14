@@ -309,6 +309,8 @@ pub(crate) struct Module {
     allow_fmad_contract: bool,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: HashSet<usize>,
+    /// Explicit DXIL wave size metadata (e.g. `Some(32)`), if any.
+    wave_size: Option<u32>,
 }
 
 impl Module {
@@ -493,6 +495,11 @@ impl Module {
     /// [`Module::optimise`] (always skipping [`Self::strict_fp_insts`]).
     pub fn set_allow_fmad_contract(&mut self, on: bool) {
         self.allow_fmad_contract = on;
+    }
+
+    /// Records explicit wave size metadata (e.g. `Some(32)`) for wave-width-sensitive passes.
+    pub fn set_wave_size(&mut self, wave_size: Option<u32>) {
+        self.wave_size = wave_size;
     }
 
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct

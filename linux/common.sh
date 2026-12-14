@@ -1,195 +1,495 @@
-#!/usr/bin/env bash
-# Shared by run.sh and setup.sh. Adapted from XiRIseven's #204 and LarpCity.
-# shellcheck shell=bash
+# Shared helpers for VODKA Linux/AMD build, setup, and launch scripts.
+# Sourced by linux/build.sh, linux/setup.sh, and linux/run.sh.
 
-die() { printf 'VODKA: %s\n' "$*" >&2; exit 1; }
-
-linux_path() {
-    local path
-    path=$(realpath -m -- "$1") || return 1
-    [[ $path != *:* && $path != *\\* && $path != *$'\n'* ]] ||
-        die "Wine paths cannot contain colons, backslashes or newlines: $1"
-    printf '%s\n' "$path"
+vodka_repo_root() {
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+  (cd "$script_dir/.." && pwd -P)
 }
 
-wine_path() {
-    printf 'Z:%s\n' "${1//\//\\}"
+vodka_abspath() {
+  local p="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m "$p"
+  elif command -v readlink >/dev/null 2>&1; then
+    readlink -f "$p" 2>/dev/null || printf '%s\n' "$p"
+  else
+    printf '%s\n' "$p"
+  fi
 }
 
-state_path() {
-    local path parent
-    [[ $1 == /* ]] || die "Use an absolute Linux path for $1"
-    path=$(linux_path "$1") || return 1
-    [[ $path != / ]] || die 'Use a dedicated directory, not /.'
-    parent=$path
-    while [[ -n $parent ]]; do
-        [[ ! -f $parent/.larp-root ]] || die "Keep saves, prefix and caches outside the checkout: $path"
-        parent=${parent%/*}
-    done
-    printf '%s\n' "$path"
+vodka_is_inside_repo() {
+  local candidate repo
+  candidate="$(vodka_abspath "$1")"
+  repo="$(vodka_abspath "$2")"
+  [[ -f "$repo/.larp-root" ]] || return 1
+  [[ "$candidate" == "$repo" || "$candidate" == "$repo/"* ]]
 }
 
-layout() {
-    local target candidate
-    root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-    if [[ -f $root/vodka.exe ]]; then
-        bin=$root
-        shaders=$root/shader-replace
+vodka_toolchain_channel() {
+  local repo_root="$1"
+  local file="$repo_root/rust-toolchain.toml"
+  local channel=""
+  if [[ -f "$file" ]]; then
+    channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$file" | head -n 1)"
+  fi
+  printf '%s\n' "${channel:-1.98.1}"
+}
+
+vodka_find_dxc() {
+  if [[ -n "${DXC:-}" && -x "$DXC" ]]; then
+    printf '%s\n' "$DXC"
+    return 0
+  fi
+  if command -v dxc >/dev/null 2>&1; then
+    command -v dxc
+    return 0
+  fi
+  local cand
+  while IFS= read -r cand; do
+    if [[ -x "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done < <((compgen -G "$HOME/.local/share/dxc*/bin/dxc" 2>/dev/null || true) | sort -Vr)
+  return 1
+}
+
+vodka_to_wine_path() {
+  local abs
+  abs="$(vodka_abspath "$1")"
+  printf 'Z:%s\n' "${abs//\//\\}"
+}
+
+vodka_load_dirs() {
+  local cfg="${VODKA_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/vodka/linux.env}"
+  local -a saved_names=()
+  local -A saved_vals=()
+  local var
+
+  while IFS= read -r var; do
+    [[ -n "$var" ]] || continue
+    if [[ -n "${!var+x}" ]]; then
+      saved_names+=("$var")
+      saved_vals["$var"]="${!var}"
+    fi
+  done < <(compgen -e LARP_ || true; compgen -e VODKA_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID VKD3D_CONFIG VKD3D_FILTER_DEVICE_NAME RADV_EXPERIMENTAL AMD_VULKAN_ICD PROTON_FSR4_UPGRADE VK_DRIVER_FILES VK_ICD_FILENAMES)
+
+  if [[ -f "$cfg" && "$cfg" != "/dev/null" ]]; then
+    local allexport_was=0
+    [[ $- == *a* ]] && allexport_was=1
+    set -a
+    # shellcheck source=/dev/null
+    source "$cfg"
+    if [[ "$allexport_was" -eq 0 ]]; then
+      set +a
+    fi
+  fi
+
+  for var in "${saved_names[@]}"; do
+    export "$var=${saved_vals[$var]}"
+  done
+
+  if [[ -n "${LARP_HOME:-}" ]]; then
+    LARP_LINUX_DATA="${LARP_LINUX_DATA:-$LARP_HOME}"
+    LARP_LINUX_CACHE="${LARP_LINUX_CACHE:-$LARP_HOME/cache}"
+  else
+    LARP_LINUX_DATA="${LARP_LINUX_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/vodka}"
+    LARP_LINUX_CACHE="${LARP_LINUX_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/vodka}"
+  fi
+}
+
+vodka_load_config() {
+  local repo_root="$1"
+  vodka_load_dirs
+
+  if vodka_is_inside_repo "$LARP_LINUX_DATA" "$repo_root"; then
+    printf 'error: LARP_LINUX_DATA (%s) must be outside the vodka repo (%s) because of .larp-root.\n' "$LARP_LINUX_DATA" "$repo_root" >&2
+    return 1
+  fi
+  if vodka_is_inside_repo "$LARP_LINUX_CACHE" "$repo_root"; then
+    printf 'error: LARP_LINUX_CACHE (%s) must be outside the vodka repo (%s) because of .larp-root.\n' "$LARP_LINUX_CACHE" "$repo_root" >&2
+    return 1
+  fi
+
+  if [[ -z "${WINEPREFIX:-}" ]]; then
+    if [[ -f "$LARP_LINUX_DATA/pfx/pfx/system.reg" ]]; then
+      WINEPREFIX="$LARP_LINUX_DATA/pfx"
+    elif [[ -f "${XDG_DATA_HOME:-$HOME/.local/share}/larp/pfx/pfx/system.reg" ]]; then
+      WINEPREFIX="${XDG_DATA_HOME:-$HOME/.local/share}/larp/pfx"
     else
-        target=${CARGO_TARGET_DIR:-target}
-        [[ $target == /* ]] || target=$root/$target
-        bin=$target/x86_64-pc-windows-msvc/release
-        shaders=$root/target/shader-replace
+      WINEPREFIX="$LARP_LINUX_DATA/pfx"
     fi
-    bin=$(linux_path "$bin")
-    shaders=$(linux_path "$shaders")
-    [[ -f $bin/vodka.exe && -r $bin/vodka.exe ]] ||
-        die "Missing $bin/vodka.exe. Extract the complete portable ZIP or build with bash linux/build.sh."
-    compiler=$bin/d3dcompiler_47.dll
-    for candidate in "$bin"/[dD]3[dD][cC][oO][mM][pP][iI][lL][eE][rR]_47.[dD][lL][lL]; do
-        [[ -e $candidate || -L $candidate ]] || continue
-        [[ ! -e $compiler || $compiler -ef $candidate ]] ||
-            die "Multiple copies of d3dcompiler_47.dll in $bin. Use a clean VODKA folder."
-        compiler=$candidate
-    done
-    compiler_sha=3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914
+  fi
+  export WINEPREFIX
+  if vodka_is_inside_repo "$WINEPREFIX" "$repo_root"; then
+    printf 'error: WINEPREFIX (%s) must be outside the vodka repo (%s) because of .larp-root.\n' "$WINEPREFIX" "$repo_root" >&2
+    return 1
+  fi
+
+  export LARP_LINUX_DATA
+  export LARP_LINUX_CACHE
+  export LARP_LINUX_DLSS_DIR="${LARP_LINUX_DLSS_DIR:-$LARP_LINUX_DATA/dlss}"
+  export LARP_LINUX_FSR_DIR="${LARP_LINUX_FSR_DIR:-$LARP_LINUX_DATA/fsr}"
+  export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
 }
 
-matches_hash() {
-    local digest
-    [[ -f $1 && -r $1 ]] || return 1
-    digest=$(sha256sum < "$1") || return 1
-    [[ ${digest%% *} == "$2" ]]
+vodka_proton_has_fsr4() {
+  [[ -f "$1/proton" ]] &&
+    grep -q 'PROTON_FSR4_UPGRADE' "$1/proton" 2>/dev/null &&
+    grep -aq 'UpdateFfxApiProviderEx' "$1/files/lib/wine/x86_64-windows/amdxc64.dll" 2>/dev/null
 }
 
-# HadesX23 (VODKA #1103) recommends GE-Proton 11-16 or newer. Compare
-# versions across all Steam installs before choosing a fallback.
-find_proton() {
-    local steam candidate name major minor best_major=-1 best_minor=-1
-    local best='' experimental='' unversioned=''
-    if [[ -n ${PROTONPATH:-} ]]; then
-        [[ -f $PROTONPATH/proton && -x $PROTONPATH/proton ]] ||
-            die "PROTONPATH must name an installed Proton directory containing executable proton: $PROTONPATH"
-        linux_path "$PROTONPATH"
-        return
+vodka_proton_radv_skip() {
+  local cand="$1"
+  local name="${cand##*/}"
+  local minor ver cachy_date
+
+  if [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
+    minor="${BASH_REMATCH[1]}"
+    if ((10#$minor < 16)); then
+      return 0
     fi
-    for steam in "$HOME/.local/share/Steam" "$HOME/.steam/root" \
-        "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam" "/usr/share/steam"; do
-        for candidate in "$steam"/compatibilitytools.d/GE-Proton*; do
-            [[ -f $candidate/proton && -x $candidate/proton ]] || continue
-            name=${candidate##*/}
-            if [[ $name =~ ^GE-Proton([0-9]+)-([0-9]+)($|[-.]) ]]; then
-                major=$((10#${BASH_REMATCH[1]}))
-                minor=$((10#${BASH_REMATCH[2]}))
-                if ((major > best_major || (major == best_major && minor > best_minor))); then
-                    best=$candidate
-                    best_major=$major
-                    best_minor=$minor
-                fi
-            elif [[ -z $unversioned ]]; then
-                unversioned=$candidate
-            fi
-        done
-        candidate="$steam/steamapps/common/Proton - Experimental"
-        if [[ -z $experimental && -f $candidate/proton && -x $candidate/proton ]]; then
-            experimental=$candidate
-        fi
-    done
-    if ((best_major > 11 || (best_major == 11 && best_minor >= 16))); then
-        linux_path "$best"
-    elif [[ -n $experimental ]]; then
-        linux_path "$experimental"
-    elif [[ -n $best || -n $unversioned ]]; then
-        candidate=${best:-$unversioned}
-        printf 'VODKA: Using %s. Prefer GE-Proton 11-16 or later, or Proton Experimental.\n' "${candidate##*/}" >&2
-        linux_path "$candidate"
-    else
-        die 'Install GE-Proton or Proton Experimental and set PROTONPATH to its directory.'
+  fi
+  if [[ "$name" == proton-cachyos* ]] && [[ -f "$cand/version" ]]; then
+    ver="$(<"$cand/version")"
+    if [[ "$ver" =~ cachyos-11\.0-([0-9]{8})(-|$) ]]; then
+      cachy_date="${BASH_REMATCH[1]}"
+      if ((10#$cachy_date < 20261120)); then
+        return 0
+      fi
     fi
+  fi
+  return 1
 }
 
-# An x86 DLL in the 64-bit search path can have the expected name. Verify
-# the DOS header, PE signature, AMD64 machine and PE32+ optional header.
-is_x64_pe() {
-    local pe
-    [[ $(od -An -tx1 -N2 -- "$1" | tr -d '[:space:]') == 4d5a ]] || return 1
-    pe=$(od -An -tu4 -j60 -N4 -- "$1" | tr -d '[:space:]') || return 1
-    [[ $pe =~ ^[0-9]+$ && $pe -ge 64 ]] || return 1
-    [[ $(od -An -tx1 -j"$pe" -N6 -- "$1" | tr -d '[:space:]') == 504500006486 &&
-       $(od -An -tx1 -j"$((pe + 24))" -N2 -- "$1" | tr -d '[:space:]') == 0b02 ]]
-}
-
-# Plain Wine also ships DLLs with these filenames. Detect the builtin marker
-# in the DOS stub so an unconfigured Wine prefix fails with a useful message.
-check_wine_dll() {
-    local dll=$bin/$1.dll
-    [[ -f $dll ]] || dll=$WINEPREFIX/drive_c/windows/system32/$1.dll
-    if [[ ! -f $dll || ! -s $dll || ! -r $dll ]] || ! is_x64_pe "$dll" 2>/dev/null ||
-        dd if="$dll" bs=16 skip=4 count=1 status=none | LC_ALL=C grep -aqFx 'Wine builtin DLL'; then
-        die "Missing native $1.dll. Configure x64 vkd3d-proton (D3D12) and DXVK (DXGI) in $WINEPREFIX or beside vodka.exe."
+vodka_ge_proton_fixed() {
+  local name="${1##*/}"
+  if [[ "$name" =~ ^GE-Proton([0-9]+)-([0-9]+)(-|$) ]]; then
+    local major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}"
+    if ((10#$major > 11)) || { ((10#$major == 11)) && ((10#$minor >= 16)); }; then
+      return 0
     fi
+  fi
+  return 1
 }
 
-runner_paths() {
-    local base
-    base=${XDG_DATA_HOME:-$HOME/.local/share}/vodka
-    data=$(state_path "${LARP_LINUX_DATA:-${LARP_DATA_DIR:-$base/data}}")
-    cache=$(state_path "${LARP_LINUX_CACHE:-${LARP_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/vodka}}")
-    runner=${VODKA_RUNNER:-proton}
-    WINEPREFIX=$(state_path "${WINEPREFIX:-$base/$runner}")
-    export WINEPREFIX
-    [[ $data/ != "$cache/"* && $cache/ != "$data/"* ]] ||
-        die 'Choose separate directories for saves and cache.'
-    [[ $WINEPREFIX/ != "$cache/"* && $WINEPREFIX/ != "$data/"* &&
-       $cache/ != "$WINEPREFIX/"* && $data/ != "$WINEPREFIX/"* ]] ||
-        die 'Keep the Wine prefix separate from saves and cache.'
-    case $runner in
-        proton)
-            PROTONPATH=$(find_proton)
-            export PROTONPATH GAMEID=${GAMEID:-umu-default}
-            command_path=$(type -P umu-run) || die 'Install umu-launcher to provide umu-run.'
-            ;;
-        wine)
-            command_path=$(type -P "${WINE:-wine}") || die 'Install Wine or set WINE to its executable.'
-            [[ -d $WINEPREFIX/drive_c && $WINEPREFIX/dosdevices/z: -ef / ]] ||
-                die 'Select an initialized 64-bit Wine prefix with a Z: mapping to / using WINEPREFIX.'
-            check_wine_dll d3d12
-            check_wine_dll d3d12core
-            check_wine_dll dxgi
-            ;;
-        *) die 'VODKA_RUNNER must be proton or wine.' ;;
+vodka_find_fsr4_proton() {
+  local root cand tier name
+  local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
+  while IFS=$'\t' read -r tier name cand; do
+    if [[ "$name" =~ ^GE-Proton ]] && ! vodka_ge_proton_fixed "$name" \
+      && [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
+      continue
+    fi
+    if vodka_proton_radv_skip "$cand"; then
+      continue
+    fi
+    if vodka_proton_has_fsr4 "$cand"; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done < <(
+    {
+      for root in "$@"; do
+        [[ -d "$root/compatibilitytools.d" ]] && compgen -G "$root/compatibilitytools.d/*" 2>/dev/null
+      done
+      [[ -d "$system" ]] && compgen -G "$system/*" 2>/dev/null
+    } | while IFS= read -r cand; do
+      name="${cand##*/}"
+      if [[ "$name" == GE-Proton* ]] && vodka_ge_proton_fixed "$name"; then
+        tier=2
+      else
+        tier=1
+      fi
+      printf '%s\t%s\t%s\n' "$tier" "$name" "$cand"
+    done | sort -t$'\t' -k1,1nr -k2,2Vr
+  )
+  return 1
+}
+
+vodka_find_proton() {
+  if [[ -n "${PROTONPATH:-}" ]]; then
+    if [[ -f "$PROTONPATH/proton" ]]; then
+      printf '%s\n' "$PROTONPATH"
+      return 0
+    fi
+    return 1
+  fi
+
+  local steam_roots=(
+    "$HOME/.local/share/Steam"
+    "$HOME/.steam/root"
+    "$HOME/.steam/steam"
+    "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
+  )
+  local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
+  local gpu cand root
+  gpu="$(vodka_detect_gpu)"
+
+  if [[ "$gpu" == "amd" ]]; then
+    cand="$(vodka_find_fsr4_proton "${steam_roots[@]}" || true)"
+    if [[ -n "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  fi
+
+  for root in "${steam_roots[@]}"; do
+    while IFS= read -r cand; do
+      if [[ -f "$cand/proton" ]] && vodka_ge_proton_fixed "$cand"; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    done < <((compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null || true) | sort -Vr)
+  done
+
+  for root in "${steam_roots[@]}"; do
+    cand="$root/steamapps/common/Proton - Experimental"
+    if [[ -f "$cand/proton" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+
+  if [[ -d "$system" ]]; then
+    while IFS= read -r cand; do
+      if [[ -f "$cand/proton" ]] && ! vodka_proton_radv_skip "$cand"; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    done < <((compgen -G "$system/proton-*" 2>/dev/null || true) | sort -Vr)
+  fi
+  return 1
+}
+
+vodka_detect_gpu() {
+  local override="${LARP_LINUX_GPU:-auto}"
+  override="${override,,}"
+  case "$override" in
+    nvidia|amd)
+      printf '%s\n' "$override"
+      return 0
+      ;;
+  esac
+
+  local drm_dir="${LARP_DRM_SYSFS:-/sys/class/drm}"
+  local vendor_file vendor has_nvidia=0 has_amd=0
+  for vendor_file in "$drm_dir"/card*/device/vendor; do
+    [[ -r "$vendor_file" ]] || continue
+    vendor="$(<"$vendor_file")"
+    vendor="${vendor,,}"
+    case "$vendor" in
+      0x10de) has_nvidia=1 ;;
+      0x1002) has_amd=1 ;;
     esac
-    command_path=$(realpath -s -- "$command_path")
+  done
+
+  if [[ "$has_amd" -eq 1 && "$has_nvidia" -eq 0 ]]; then
+    printf 'amd\n'
+  elif [[ "$has_nvidia" -eq 1 ]]; then
+    printf 'nvidia\n'
+  elif [[ "$has_amd" -eq 1 ]]; then
+    printf 'amd\n'
+  else
+    printf 'unknown\n'
+  fi
 }
 
-preflight() {
-    local dxil
-    layout
-    [[ $(uname -m) == x86_64 ]] || die 'The portable build requires x86-64 Linux.'
-    if [[ -r /proc/cpuinfo ]] && ! grep -qw avx2 /proc/cpuinfo; then
-        die 'The portable build requires an x86-64-v3 processor with AVX2.'
+# When multiple AMD GPUs are present (e.g. RX 9070 XT + Ryzen iGPU), return the
+# discrete AMD GPU's name filter for VKD3D_FILTER_DEVICE_NAME.
+vodka_detect_amd_device_filter() {
+  if [[ -n "${VKD3D_FILTER_DEVICE_NAME:-}" ]]; then
+    printf '%s\n' "$VKD3D_FILTER_DEVICE_NAME"
+    return 0
+  fi
+  local drm_dir="${LARP_DRM_SYSFS:-/sys/class/drm}"
+  local card count=0 best_vram=0 best_dev=""
+  for card in "$drm_dir"/card[0-9]*; do
+    [[ -r "$card/device/vendor" ]] || continue
+    [[ "${card##*/}" == *-* ]] && continue
+    local vendor
+    vendor="$(<"$card/device/vendor")"
+    [[ "${vendor,,}" == "0x1002" ]] || continue
+    count=$((count + 1))
+    local vram=0
+    if [[ -r "$card/device/mem_info_vram_total" ]]; then
+      vram="$(<"$card/device/mem_info_vram_total")"
     fi
-    for dxil in "$shaders"/*.dxil; do
-        [[ -f $dxil && -s $dxil ]] || die "Missing or empty compiled shaders in $shaders. Extract the full ZIP."
-    done
-    runner_paths
-    if ! matches_hash "$compiler" "$compiler_sha"; then
-        [[ ! -e $compiler && ! -L $compiler ]] || die "Unexpected compiler at $compiler. Use a clean VODKA folder."
-        matches_hash "$WINEPREFIX/drive_c/windows/system32/d3dcompiler_47.dll" "$compiler_sha" ||
-            matches_hash "$WINEPREFIX/pfx/drive_c/windows/system32/d3dcompiler_47.dll" "$compiler_sha" ||
-            die 'Missing Microsoft shader compiler. Run bash linux/setup.sh --install-compiler.'
+    if (( vram > best_vram )); then
+      best_vram="$vram"
+      best_dev="$(<"$card/device/device")"
     fi
+  done
+  if (( count <= 1 )); then
+    return 0
+  fi
+  # Ask vulkaninfo for the exact discrete GPU deviceName when available.
+  if command -v vulkaninfo >/dev/null 2>&1; then
+    local name
+    name="$(vulkaninfo --summary 2>/dev/null | awk '
+      /PHYSICAL_DEVICE_TYPE_DISCRETE_GPU/ { disc=1 }
+      disc && /deviceName[[:space:]]*=/ {
+        sub(/^.*deviceName[[:space:]]*=[[:space:]]*/, "")
+        sub(/[[:space:]]*\(RADV.*$/, "")
+        print
+        exit
+      }
+    ')"
+    if [[ -n "$name" ]]; then
+      printf '%s\n' "$name"
+      return 0
+    fi
+  fi
+  case "${best_dev,,}" in
+    0x7550) printf 'RX 9070 XT\n' ;;
+    0x7551) printf 'RX 9070\n' ;;
+    0x7552) printf 'RX 9070 GRE\n' ;;
+    0x7590) printf 'RX 9060 XT\n' ;;
+    0x7591) printf 'RX 9060\n' ;;
+    0x744c) printf 'RX 7900\n' ;;
+    0x7448) printf 'RX 7900 GRE\n' ;;
+    0x747e) printf 'RX 7800 XT\n' ;;
+    0x7470) printf 'RX 7700 XT\n' ;;
+    0x7480) printf 'RX 7600\n' ;;
+    0x73a5) printf 'RX 6950 XT\n' ;;
+    0x73bf) printf 'RX 6800\n' ;;
+    0x73df) printf 'RX 6700 XT\n' ;;
+    0x73ff) printf 'RX 6600\n' ;;
+    *) ;;
+  esac
 }
 
-# Make non-home drives visible inside the Steam runtime container.
-expose_paths() {
-    local path
-    for path in "$@"; do
-        case $path in
-            /run/media/*) ;; # Removable game libraries, including Steam Deck microSD
-            /|/home/*|/usr/*|/run/*|/tmp/*|/nix/*|/etc/*|/dev/*|/sys/*|/proc/*) continue ;;
-        esac
-        case ":${PRESSURE_VESSEL_FILESYSTEMS_RW:-}:" in *":$path:"*) continue ;; esac
-        export PRESSURE_VESSEL_FILESYSTEMS_RW="${PRESSURE_VESSEL_FILESYSTEMS_RW:+$PRESSURE_VESSEL_FILESYSTEMS_RW:}$path"
-    done
+# Return 0 when an AMD RDNA 4 (GFX12 / RX 9000-series) discrete GPU is detected.
+# RDNA 2 / RDNA 3 GPUs lack native FP8 FSR 4 hardware and should default to FSR 3.1
+# unless the user explicitly sets PROTON_FSR4_UPGRADE=1.
+vodka_is_rdna4() {
+  local card vend dev
+  for card in /sys/class/drm/card[0-9]*; do
+    [[ -f "$card/device/vendor" && -f "$card/device/device" ]] || continue
+    vend="$(<"$card/device/vendor")"
+    [[ "${vend,,}" == "0x1002" ]] || continue
+    dev="$(<"$card/device/device")"
+    case "${dev,,}" in
+      0x755*|0x756*|0x757*|0x758*|0x759*) return 0 ;;
+    esac
+  done
+  if command -v vulkaninfo >/dev/null 2>&1; then
+    if vulkaninfo --summary 2>/dev/null | grep -qiE 'GFX12|RX 90[67]0'; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+vodka_wine_system32_dir() {
+  printf '%s/pfx/drive_c/windows/system32\n' "$WINEPREFIX"
+}
+
+vodka_has_native_d3dcompiler() {
+  local dll size
+  dll="$(vodka_wine_system32_dir)/d3dcompiler_47.dll"
+  [[ -f "$dll" ]] || return 1
+  size="$(stat -c '%s' "$dll" 2>/dev/null || wc -c < "$dll" 2>/dev/null || echo 0)"
+  [[ "$size" -ge 1000000 ]]
+}
+
+vodka_has_old_d3dcompiler() {
+  local dll
+  dll="$(vodka_wine_system32_dir)/d3dcompiler_47.dll"
+  [[ -f "$dll" ]] && [[ "$(sha256sum "$dll" | cut -d ' ' -f 1)" == "e994847e01a6f1e4cbdc5a864616ac262f67ee4f14db194984661a8d927ab7f4" ]]
+}
+
+# Check whether user.reg reports Windows 11 for vodka.exe (needed for AMD FSR FG).
+vodka_has_win11_appdefault() {
+  local reg="$1" exe="${2:-vodka.exe}"
+  [[ -f "$reg" ]] || return 1
+  awk -v target="$exe" '
+    /^\[/ {
+      low = tolower($0)
+      inside = (index(low, "software\\\\wine\\\\appdefaults\\\\" tolower(target) "]") > 0)
+      next
+    }
+    inside && tolower($0) ~ /^"version"="win11"/ { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$reg"
+}
+
+vodka_collect_pv_paths() {
+  local -a raw_paths=()
+  local item existing target parent
+
+  if [[ -n "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" ]]; then
+    IFS=':' read -r -a existing <<< "$PRESSURE_VESSEL_FILESYSTEMS_RW"
+    raw_paths+=("${existing[@]}")
+  fi
+
+  for item in "$@"; do
+    [[ -n "$item" ]] || continue
+    if [[ -e "$item" ]]; then
+      if [[ -L "$item" ]]; then
+        target="$(realpath -e "$item" 2>/dev/null || true)"
+        if [[ -n "$target" ]]; then
+          parent="$target"
+          [[ -f "$parent" ]] && parent="$(dirname "$parent")"
+          raw_paths+=("$parent")
+        fi
+      fi
+      parent="$(vodka_abspath "$item")"
+      [[ -f "$parent" ]] && parent="$(dirname "$parent")"
+      raw_paths+=("$parent")
+    else
+      raw_paths+=("$(vodka_abspath "$item")")
+    fi
+  done
+
+  local -A seen=()
+  local -a filtered=()
+  local p
+  for p in "${raw_paths[@]}"; do
+    [[ -n "$p" && "$p" != *:* ]] || continue
+    case "$p" in
+      /|/home|/home/*|/tmp|/tmp/*|/usr|/usr/*|/var|/var/*|/etc|/etc/*|/run|/run/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/nix|/nix/*)
+        continue
+        ;;
+    esac
+    if [[ -z "${seen[$p]:-}" ]]; then
+      seen["$p"]=1
+      filtered+=("$p")
+    fi
+  done
+
+  local IFS=':'
+  printf '%s\n' "${filtered[*]:-}"
+}
+
+VODKA_IDLE_HOLDER_PID=""
+vodka_inhibit_idle_start() {
+  local val="${LARP_LINUX_INHIBIT_IDLE:-1}"
+  [[ "${val,,}" == "0" || "${val,,}" == "off" ]] && return 0
+  local desktop=":${XDG_CURRENT_DESKTOP:-}:"
+  desktop="${desktop^^}"
+  local tool=""
+  local -a inhibitor=()
+  case "$desktop" in
+    *:GNOME:*)
+      tool="gnome-session-inhibit"
+      inhibitor=(gnome-session-inhibit --inhibit idle --reason "VODKA is running")
+      ;;
+    *:KDE:*)
+      tool="kde-inhibit"
+      inhibitor=(kde-inhibit --power --screenSaver)
+      ;;
+  esac
+  if [[ -n "$tool" ]] && command -v "$tool" >/dev/null 2>&1; then
+    "${inhibitor[@]}" bash -c 'while kill -0 "$1" 2>/dev/null; do sleep 1; done' _ "$$" >/dev/null 2>&1 &
+    VODKA_IDLE_HOLDER_PID=$!
+  fi
+}
+
+vodka_inhibit_idle_stop() {
+  if [[ -n "$VODKA_IDLE_HOLDER_PID" ]]; then
+    kill "$VODKA_IDLE_HOLDER_PID" 2>/dev/null || true
+    VODKA_IDLE_HOLDER_PID=""
+  fi
 }

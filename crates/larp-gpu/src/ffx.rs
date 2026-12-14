@@ -26,6 +26,7 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
+pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
@@ -227,6 +228,14 @@ pub struct BackendDx12 {
     pub device: *mut c_void,
 }
 
+/// `ffxOverrideVersion`: pins an effect context to a specific offered provider version ID.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version: u64,
+}
+
 /// `ffxQueryDescGetVersions`.
 #[repr(C)]
 struct GetVersions {
@@ -359,14 +368,41 @@ pub fn prepare() -> Result<String, String> {
     ANSWER.get_or_init(load).clone()
 }
 
+fn beside_exe(dir_name: &str) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let beside = exe.parent()?.join(dir_name);
+    Some(beside.display().to_string())
+}
+
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
-    let folder = std::env::var("LARP_FSR_PATH")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
-    let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
+    let env_folder = std::env::var("LARP_FSR_PATH").ok().filter(|p| !p.trim().is_empty());
+    let folder = match env_folder {
+        Some(f) => f,
+        None => beside_exe("fsr")
+            .filter(|dir| std::path::Path::new(&format!(r"{}\amd_fidelityfx_loader_dx12.dll", dir.trim_end_matches(['\\', '/']))).is_file())
+            .ok_or("LARP_FSR_PATH unset (and no fsr\\amd_fidelityfx_loader_dx12.dll beside executable)")?,
+    };
+    let base = folder.trim_end_matches(['\\', '/']);
+    // Preload the sibling effect DLLs by full path before loading the loader:
+    // `amd_fidelityfx_loader_dx12.dll` resolves them via bare `LoadLibraryA` /
+    // `GetModuleHandleA`, which otherwise fails under Wine (and Windows) when
+    // `LARP_FSR_PATH` is a subdirectory such as `fsr\` rather than the exe dir.
+    for effect in [
+        "amd_fidelityfx_upscaler_dx12.dll",
+        "amd_fidelityfx_framegeneration_dx12.dll",
+    ] {
+        let effect_path = format!(r"{base}\{effect}");
+        if std::path::Path::new(&effect_path).is_file() {
+            let ew = wide(&effect_path);
+            let h = unsafe { LoadLibraryExW(ew.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+            if h.is_null() {
+                tracing::warn!(path = %effect_path, "FidelityFX sibling DLL failed to preload");
+            }
+        }
+    }
+    let path = format!(r"{base}\amd_fidelityfx_loader_dx12.dll");
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
     // libraries the loader loads from its own folder.

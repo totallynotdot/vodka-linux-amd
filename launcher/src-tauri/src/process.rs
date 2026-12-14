@@ -59,6 +59,10 @@ struct Active {
     kind: Option<Kind>,
     child: Option<Child>,
     cancelled: bool,
+    #[cfg(target_os = "linux")]
+    proton_path: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    wine_prefix: Option<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -67,6 +71,7 @@ pub struct Runner {
 }
 
 pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
     let mut command = Command::new(path);
     #[cfg(windows)]
     {
@@ -76,6 +81,7 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+#[allow(dead_code)]
 fn ps_single_quote(text: &str) -> String {
     // PowerShell reads U+2018, U+2019, U+201A and U+201B as a single quote too.
     let mut quoted = String::with_capacity(text.len() + 2);
@@ -88,6 +94,411 @@ fn ps_single_quote(text: &str) -> String {
     }
     quoted.push('\'');
     quoted
+}
+
+pub fn to_wine_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s.len() >= 2 && s.as_bytes()[1] == b':' {
+        return s.into_owned();
+    }
+    let normalized = s.replace('/', "\\");
+    if normalized.starts_with('\\') {
+        format!("Z:{normalized}")
+    } else {
+        format!("Z:\\{normalized}")
+    }
+}
+
+fn env_path(path: &Path) -> std::ffi::OsString {
+    if cfg!(target_os = "linux") {
+        std::ffi::OsString::from(to_wine_path(path))
+    } else {
+        path.as_os_str().to_os_string()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_standard_pv_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    if s.is_empty() || s.contains(':') {
+        return true;
+    }
+    if s == "/run/media" || s.starts_with("/run/media/") {
+        return false;
+    }
+    matches!(
+        s.as_ref(),
+        "/" | "/home" | "/tmp" | "/usr" | "/var" | "/etc" | "/run" | "/dev" | "/proc" | "/sys" | "/nix"
+    ) || [
+        "/home/", "/tmp/", "/usr/", "/var/", "/etc/", "/run/", "/dev/", "/proc/", "/sys/", "/nix/",
+    ]
+    .iter()
+    .any(|prefix| s.starts_with(prefix))
+}
+
+#[cfg(target_os = "linux")]
+fn collect_pv_rw_paths(paths: &[PathBuf]) -> Option<String> {
+    let mut out = Vec::new();
+    for raw in paths {
+        let mut candidates = Vec::new();
+        if let Ok(canon) = fs::canonicalize(raw) {
+            candidates.push(canon);
+        }
+        if raw.exists() {
+            candidates.push(raw.clone());
+        }
+        for mut path in candidates {
+            if path.is_file()
+                && let Some(parent) = path.parent()
+            {
+                path = parent.to_owned();
+            }
+            if !is_standard_pv_path(&path) && !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(
+            out.into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(":"),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cmd_quote_arg(arg: &str) -> String {
+    let escaped_pct = arg.replace('%', "%%");
+    let needs_quotes = escaped_pct.is_empty()
+        || escaped_pct.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '(' | ')' | ';' | ',' | '=')
+        });
+    if needs_quotes {
+        format!("\"{}\"", escaped_pct.replace('"', "\\\""))
+    } else {
+        escaped_pct
+    }
+}
+
+#[cfg(target_os = "linux")]
+const EXIT_SENTINEL: &str = "__VODKA_EXIT_CODE__=";
+
+#[cfg(target_os = "linux")]
+fn parse_exit_sentinel(line: &str) -> Option<i32> {
+    let raw = line.trim().strip_prefix(EXIT_SENTINEL)?.trim();
+    raw.parse::<i32>()
+        .ok()
+        .or_else(|| raw.parse::<u32>().ok().map(|u| u as i32))
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxBatchGuard {
+    files: Vec<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxBatchGuard {
+    fn drop(&mut self) {
+        for path in &self.files {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wrap_linux_umu_batch(
+    original: Command,
+    root: &Path,
+    logs_dir: &Path,
+) -> Result<(Command, Option<(PathBuf, LinuxBatchGuard)>)> {
+    use std::os::unix::process::CommandExt;
+
+    let program = original.get_program().to_owned();
+    let prog_name = Path::new(&program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let args: Vec<std::ffi::OsString> = original.get_args().map(ToOwned::to_owned).collect();
+
+    let (is_direct_proton, exe_idx) = if prog_name == "umu-run" {
+        (false, 0usize)
+    } else if prog_name == "proton" && args.first().is_some_and(|a| a == "run") {
+        (true, 1usize)
+    } else {
+        return Ok((original, None));
+    };
+    let Some(exe_os) = args.get(exe_idx) else {
+        return Ok((original, None));
+    };
+    let exe_path = Path::new(exe_os);
+    if !exe_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Ok((original, None));
+    }
+
+    fs::create_dir_all(logs_dir).context("Creating launcher log directory")?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let batch_path = logs_dir.join(format!("vodka-run-{pid}-{stamp}.cmd"));
+    let live_log = logs_dir.join(format!("vodka-live-{pid}-{stamp}.log"));
+    File::create(&live_log).with_context(|| format!("Creating {}", live_log.display()))?;
+
+    let root_win = to_wine_path(root);
+    let exe_win = to_wine_path(exe_path);
+    let log_win = to_wine_path(&live_log);
+    let forwarded = args[exe_idx + 1..]
+        .iter()
+        .map(|a| cmd_quote_arg(&a.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let batch_text = format!(
+        "@echo off\r\ncd /d {root}\r\n{exe} {forwarded} > {log} 2>&1\r\nset VODKA_RC=%ERRORLEVEL%\r\necho {EXIT_SENTINEL}%VODKA_RC% >> {log}\r\nexit /b %VODKA_RC%\r\n",
+        root = cmd_quote_arg(&root_win),
+        exe = cmd_quote_arg(&exe_win),
+        log = cmd_quote_arg(&log_win),
+    );
+    fs::write(&batch_path, batch_text.as_bytes())
+        .with_context(|| format!("Writing {}", batch_path.display()))?;
+
+    let mut wrapped = command(&program);
+    if is_direct_proton {
+        wrapped.arg("run");
+    }
+    wrapped.args(["cmd", "/c", &to_wine_path(&batch_path)]);
+    if let Some(dir) = original.get_current_dir() {
+        wrapped.current_dir(dir);
+    } else {
+        wrapped.current_dir(root);
+    }
+    let mut extra_pv = None;
+    if !is_standard_pv_path(logs_dir) {
+        extra_pv = Some(logs_dir.to_string_lossy().into_owned());
+    }
+    let mut saw_pv = false;
+    for (k, v) in original.get_envs() {
+        match v {
+            Some(val) => {
+                if k == "PRESSURE_VESSEL_FILESYSTEMS_RW"
+                    && let Some(ref extra) = extra_pv
+                {
+                    saw_pv = true;
+                    let mut combined = val.to_string_lossy().into_owned();
+                    if !combined.split(':').any(|p| p == extra) {
+                        if !combined.is_empty() {
+                            combined.push(':');
+                        }
+                        combined.push_str(extra);
+                    }
+                    wrapped.env(k, combined);
+                } else {
+                    wrapped.env(k, val);
+                }
+            }
+            None => {
+                wrapped.env_remove(k);
+            }
+        }
+    }
+    if !saw_pv && let Some(extra) = extra_pv {
+        wrapped.env("PRESSURE_VESSEL_FILESYSTEMS_RW", extra);
+    }
+    wrapped
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let guard = LinuxBatchGuard {
+        files: vec![batch_path, live_log.clone()],
+    };
+    Ok((wrapped, Some((live_log, guard))))
+}
+
+#[cfg(target_os = "linux")]
+fn tail_live_log(
+    path: PathBuf,
+    output: mpsc::Sender<Line>,
+    child_done: Arc<std::sync::atomic::AtomicBool>,
+    exit_code: Arc<Mutex<Option<i32>>>,
+) {
+    use std::sync::atomic::Ordering;
+
+    let Ok(mut file) = File::open(&path) else {
+        return;
+    };
+    let mut pending = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut final_drain_done = false;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => {
+                if child_done.load(Ordering::Acquire) {
+                    if !final_drain_done {
+                        final_drain_done = true;
+                        thread::sleep(Duration::from_millis(120));
+                        continue;
+                    }
+                    if !pending.is_empty() {
+                        let text = String::from_utf8_lossy(&pending)
+                            .trim_end_matches(['\n', '\r'])
+                            .to_owned();
+                        pending.clear();
+                        if let Some(code) = parse_exit_sentinel(&text) {
+                            *exit_code.lock().unwrap() = Some(code);
+                        } else if !text.is_empty() {
+                            let _ = output.send(Line { source: "stdout", text });
+                        }
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            Ok(n) => {
+                pending.extend_from_slice(&buf[..n]);
+                while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                    let text = String::from_utf8_lossy(&line_bytes)
+                        .trim_end_matches(['\n', '\r'])
+                        .to_owned();
+                    if let Some(code) = parse_exit_sentinel(&text) {
+                        *exit_code.lock().unwrap() = Some(code);
+                    } else if output.send(Line { source: "stdout", text }).is_err() {
+                        return;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn find_umu_run() -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("umu-run");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for fixed in ["/usr/bin/umu-run", "/usr/local/bin/umu-run"] {
+        let p = PathBuf::from(fixed);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn resolve_fsr_dir(root: &Path, game_dir: &Path) -> PathBuf {
+    let mut candidates = vec![root.join("fsr"), game_dir.join("bin").join("fsr")];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(home.join(".local/share/vodka/fsr"));
+        candidates.push(home.join(".local/share/larp/fsr"));
+    }
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("amd_fidelityfx_loader_dx12.dll").is_file())
+        .unwrap_or_else(|| root.join("fsr"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn prefix_has_vodka_win11(prefix: &Path) -> bool {
+    for reg in [prefix.join("pfx/user.reg"), prefix.join("user.reg")] {
+        let Ok(text) = fs::read_to_string(&reg) else {
+            continue;
+        };
+        let mut in_section = false;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                in_section = t
+                    .to_ascii_lowercase()
+                    .contains("software\\\\wine\\\\appdefaults\\\\vodka.exe");
+                continue;
+            }
+            if in_section && t.eq_ignore_ascii_case("\"version\"=\"win11\"") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub fn apply_vodka_win11_appdefault(config: &Config) -> Result<bool> {
+    let prefix = if !config.paths.wine_prefix.as_os_str().is_empty() {
+        config.paths.wine_prefix.clone()
+    } else {
+        config::default_wine_prefix()
+    };
+    if prefix_has_vodka_win11(&prefix) {
+        return Ok(false);
+    }
+    let proton = if !config.paths.proton_path.as_os_str().is_empty() {
+        config.paths.proton_path.clone()
+    } else {
+        config::find_proton_installations()
+            .into_iter()
+            .next()
+            .map(|p| p.path)
+            .context("No Proton installation found to configure Wine prefix")?
+    };
+    fs::create_dir_all(&prefix).context("Creating Wine prefix directory")?;
+    let mut cmd = if let Some(umu) = find_umu_run() {
+        let mut c = command(umu);
+        c.env("GAMEID", "umu-default")
+            .env("PROTONPATH", &proton)
+            .env("WINEPREFIX", &prefix);
+        c
+    } else {
+        let mut c = command(proton.join("proton"));
+        c.arg("run")
+            .env("STEAM_COMPAT_DATA_PATH", &prefix)
+            .env("WINEPREFIX", prefix.join("pfx"));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            c.env(
+                "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+                home.join(".local/share/Steam"),
+            );
+        }
+        c
+    };
+    let status = cmd
+        .args([
+            "reg",
+            "add",
+            r"HKCU\Software\Wine\AppDefaults\vodka.exe",
+            "/v",
+            "Version",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "win11",
+            "/f",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("Running reg add in Proton prefix")?;
+    ensure!(
+        status.success(),
+        "Proton reg add for vodka.exe=win11 failed (exit {:?})",
+        status.code()
+    );
+    Ok(true)
 }
 
 /// A declined UAC prompt exits 1223 (ERROR_CANCELLED), not `exit $null` (0).
@@ -190,6 +601,9 @@ fn apply_truekeys_compat(
 /// `vodka.exe` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
+    if cfg!(target_os = "linux") {
+        return;
+    }
     let is_nvidia = crate::hardware::detect()
         .gpu
         .is_some_and(|gpu| gpu.to_ascii_lowercase().contains("nvidia"));
@@ -366,6 +780,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_TITLE_MEMORY",
+    "LARP_MOUSE_RAW_THREAD",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -396,6 +812,80 @@ fn prepare_command_for_adapter(
     if let Some(reason) = crate::cpu::incompatibility(&paths.larp_exe) {
         anyhow::bail!(reason);
     }
+    #[cfg(target_os = "linux")]
+    let mut child = {
+        use std::os::unix::process::CommandExt;
+        let proton = if !paths.proton_path.as_os_str().is_empty() {
+            paths.proton_path.clone()
+        } else {
+            config::find_proton_installations()
+                .into_iter()
+                .next()
+                .map(|p| p.path)
+                .unwrap_or_else(|| {
+                    if cfg!(test) {
+                        PathBuf::from("/usr/share/proton")
+                    } else {
+                        PathBuf::new()
+                    }
+                })
+        };
+        ensure!(
+            cfg!(test) || (!proton.as_os_str().is_empty() && proton.join("proton").is_file()),
+            "No Proton installation selected or found. Install GE-Proton11-16+ and select it in Settings -> Game & Paths."
+        );
+        let prefix = if !paths.wine_prefix.as_os_str().is_empty() {
+            paths.wine_prefix.clone()
+        } else {
+            config::default_wine_prefix()
+        };
+        if !cfg!(test) {
+            fs::create_dir_all(&prefix).context("Creating the Proton Wine prefix directory")?;
+        }
+        let mut cmd = if let Some(umu) = find_umu_run() {
+            let mut c = command(umu);
+            c.env("GAMEID", "umu-default")
+                .env("PROTONPATH", &proton)
+                .env("WINEPREFIX", &prefix)
+                .arg(&paths.larp_exe);
+            c
+        } else {
+            let mut c = command(proton.join("proton"));
+            c.arg("run")
+                .arg(&paths.larp_exe)
+                .env("STEAM_COMPAT_DATA_PATH", &prefix)
+                .env("WINEPREFIX", prefix.join("pfx"));
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                c.env(
+                    "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+                    home.join(".local/share/Steam"),
+                );
+            }
+            c
+        };
+        cmd.process_group(0);
+        cmd.env("AMD_VULKAN_ICD", "RADV")
+            .env("VKD3D_CONFIG", "pipeline_library_app_cache")
+            .env("LARP_TITLE_MEMORY", "title")
+            .env(
+                "LARP_MOUSE_RAW_THREAD",
+                if config.launch.mouse_raw_thread { "1" } else { "0" },
+            );
+        if config.launch.fsr4_upgrade {
+            cmd.env("PROTON_FSR4_UPGRADE", "1");
+        }
+        if config.launch.radv_transfer_queue {
+            cmd.env("RADV_EXPERIMENTAL", "transfer_queue");
+        }
+        if !config.launch.vkd3d_device_filter.trim().is_empty() {
+            cmd.env(
+                "VKD3D_FILTER_DEVICE_NAME",
+                config.launch.vkd3d_device_filter.trim(),
+            );
+        }
+        cmd
+    };
+    #[cfg(not(target_os = "linux"))]
     let mut child = command(&paths.larp_exe);
     child.current_dir(root);
     child
@@ -412,6 +902,13 @@ fn prepare_command_for_adapter(
         }
     }
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    #[cfg(target_os = "linux")]
+    {
+        child.env("LARP_TITLE_MEMORY", "title").env(
+            "LARP_MOUSE_RAW_THREAD",
+            if config.launch.mouse_raw_thread { "1" } else { "0" },
+        );
+    }
     if kind == Kind::Profile {
         return Ok(child);
     }
@@ -425,35 +922,58 @@ fn prepare_command_for_adapter(
     let shaders = config::writable_dir(&paths.cache_dir.join("shaders"))?;
     fs::create_dir_all(&shaders)
         .with_context(|| format!("Creating the shader cache directory: {}", shaders.display()))?;
+    #[cfg(target_os = "linux")]
+    {
+        let vkd3d_cache = paths.cache_dir.join("vkd3d-cache");
+        let _ = fs::create_dir_all(&vkd3d_cache);
+        child.env("VKD3D_SHADER_CACHE_PATH", &vkd3d_cache);
+    }
     child
-        .env("LARP_GAME_DIR", &paths.game_dir)
-        .env("LARP_CACHE_DIR", &paths.cache_dir);
+        .env("LARP_GAME_DIR", env_path(&paths.game_dir))
+        .env("LARP_CACHE_DIR", env_path(&paths.cache_dir));
     let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let dev_compiled_shaders = root.join("../../shader-replace");
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
         if !paths.shader_replace.is_dir() {
             anyhow::bail!(
-                "The configured shader-replace folder does not exist: {}. Extract the full vodka-win64.zip archive or fix Shader Replacements in Settings -> Advanced.",
+                "The configured shader-replace folder does not exist: {}. Fix Shader Replacements in Settings -> Advanced.",
                 paths.shader_replace.display()
             );
         }
         Some(paths.shader_replace.clone())
     } else {
-        [root.join("shader-replace"), source_shaders]
-            .into_iter()
-            .find(|path| path.is_dir())
+        [
+            root.join("shader-replace"),
+            dev_compiled_shaders,
+            source_shaders,
+        ]
+        .into_iter()
+        .find(|path| path.is_dir())
     };
     let Some(dir) = shader_replace else {
         anyhow::bail!(
-            "Missing 'shader-replace' folder next to vodka.exe ({}). Extract the full vodka-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
+            "Missing 'shader-replace' folder next to vodka.exe ({}). Keep the shader-replace folder next to vodka.exe.",
             root.join("shader-replace").display()
         );
     };
-    child.env("LARP_SHADER_REPLACE", dir);
+    child.env("LARP_SHADER_REPLACE", env_path(&dir));
+    #[cfg(target_os = "linux")]
+    let mut pv_paths: Vec<PathBuf> = vec![
+        root.to_owned(), paths.game_dir.clone(), paths.cache_dir.clone(), dir.clone(),
+    ];
+    #[cfg(target_os = "linux")]
+    {
+        if paths.data_dir.is_absolute() { pv_paths.push(paths.data_dir.clone()); }
+        if !paths.wine_prefix.as_os_str().is_empty() { pv_paths.push(paths.wine_prefix.clone()); }
+        if let Some(joined) = collect_pv_rw_paths(&pv_paths) {
+            child.env("PRESSURE_VESSEL_FILESYSTEMS_RW", joined);
+        }
+    }
     let launch = &config.launch;
     if kind == Kind::Shaders {
         // Match the screen effects selected during play without requiring a writable profile.
         if paths.data_dir.is_absolute() {
-            child.env("LARP_DATA_DIR", &paths.data_dir);
+            child.env("LARP_DATA_DIR", env_path(&paths.data_dir));
         }
         // shader_cache::pipeline_host bypasses the offline hardware host for WARP.
         // Keep software validation independent of gameplay's plugin settings.
@@ -473,7 +993,7 @@ fn prepare_command_for_adapter(
                 .context("Key bindings file (Settings -> Keybinds)")?;
         }
         let data = config::data_dir(&paths.data_dir)?;
-        child.env("LARP_DATA_DIR", data);
+        child.env("LARP_DATA_DIR", env_path(&data));
         let bindings_file = if saved_bindings {
             Some(paths.bindings.clone())
         } else {
@@ -499,7 +1019,9 @@ fn prepare_command_for_adapter(
             .ok()
         };
         if let Some(bindings) = bindings_file {
-            child.env("LARP_MNK_BINDINGS", bindings);
+            #[cfg(target_os = "linux")]
+            if let Some(parent) = bindings.parent() { pv_paths.push(parent.to_owned()); }
+            child.env("LARP_MNK_BINDINGS", env_path(&bindings));
         }
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
     }
@@ -509,6 +1031,9 @@ fn prepare_command_for_adapter(
     // The offline host skips presentation plugins and the title's mod loader.
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
+    #[cfg(target_os = "linux")]
+    let fsr_dir = resolve_fsr_dir(root, &paths.game_dir);
+    #[cfg(not(target_os = "linux"))]
     let fsr_dir = resolve_runtime_dir(
         root,
         &paths.game_dir,
@@ -519,14 +1044,25 @@ fn prepare_command_for_adapter(
     let xess_dir = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess.dll")
         .or_else(|| resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll"))
         .unwrap_or_else(|| root.join("xess"));
-    let streamline_dir =
-        resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
+    let streamline_dir = if cfg!(target_os = "linux") {
+        None
+    } else {
+        resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll")
+    };
     child
-        .env("LARP_DLSS_PATH", dlss_dir)
-        .env("LARP_FSR_PATH", fsr_dir)
-        .env("LARP_XESS_PATH", &xess_dir);
+        .env("LARP_DLSS_PATH", env_path(&dlss_dir))
+        .env("LARP_FSR_PATH", env_path(&fsr_dir))
+        .env("LARP_XESS_PATH", env_path(&xess_dir));
     if let Some(ref dir) = streamline_dir {
-        child.env("LARP_STREAMLINE_DIR", dir);
+        child.env("LARP_STREAMLINE_DIR", env_path(dir));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        pv_paths.push(fsr_dir.clone());
+        if xess_dir.is_dir() { pv_paths.push(xess_dir.clone()); }
+        if let Some(joined) = collect_pv_rw_paths(&pv_paths) {
+            child.env("PRESSURE_VESSEL_FILESYSTEMS_RW", joined);
+        }
     }
     let saved_settings = if paths.data_dir.is_absolute() {
         settings::load(&paths.data_dir).unwrap_or_default()
@@ -548,10 +1084,10 @@ fn prepare_command_for_adapter(
         if kind == Kind::Play {
             child.env("LARP_XESS_FG", mult);
         }
-    } else {
+    } else if !cfg!(target_os = "linux") {
         match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some()) {
             Ok(Some(mfg)) => {
-                child.env("LARP_MFG_UNLOCKER", mfg);
+                child.env("LARP_MFG_UNLOCKER", env_path(&mfg));
                 if kind == Kind::Play {
                     mark_mfg_menu_seen(root);
                 }
@@ -570,7 +1106,7 @@ fn prepare_command_for_adapter(
             .unwrap_or_else(|| root.join("dlss-int8"));
         child
             .env("LARP_DLSS_INT8", &launch.dlss_int8)
-            .env("LARP_DLSS_INT8_DIR", dir);
+            .env("LARP_DLSS_INT8_DIR", env_path(&dir));
     }
     child
         .env("LARP_RT", "hardware")
@@ -580,7 +1116,7 @@ fn prepare_command_for_adapter(
     if launch.disable_native_mods {
         child.env(NATIVE_MODS_OVERRIDE, "1");
     } else if let Ok(Some(dir)) = crate::mods::extra_dir(config) {
-        child.env("LARP_MODS_DIR", dir);
+        child.env("LARP_MODS_DIR", env_path(&dir));
     }
     if let Some(bias) = launch.mip_bias {
         child.env("LARP_MIP_BIAS", bias.to_string());
@@ -650,6 +1186,8 @@ fn prepare_command_for_adapter(
     }
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
+    } else if cfg!(target_os = "linux") {
+        child.env("LARP_ASYNC_COMPUTE", "1");
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
@@ -680,7 +1218,7 @@ fn prepare_command_for_adapter(
 
     child
         .arg("run")
-        .arg(paths.game_dir.join(GAME_EXE))
+        .arg(env_path(&paths.game_dir.join(GAME_EXE)))
         .arg("--execute")
         .args(["--console", &launch.console]);
     for (flag, value) in [
@@ -1147,11 +1685,25 @@ impl Diagnostics {
 
 struct RunReport {
     exit: ExitStatus,
+    windows_exit_code: Option<i32>,
     pid: u32,
     started: u64,
     unknown_prepare: bool,
     compatibility_mode: bool,
     diagnostics: Diagnostics,
+}
+
+impl RunReport {
+    fn exit_code(&self) -> Option<i32> {
+        self.windows_exit_code.or_else(|| self.exit.code())
+    }
+
+    fn succeeded(&self) -> bool {
+        match self.windows_exit_code {
+            Some(code) => code == 0 && self.exit.success(),
+            None => self.exit.success(),
+        }
+    }
 }
 
 struct Output {
@@ -1188,12 +1740,56 @@ impl Runner {
 
     pub fn stop(&self) -> Result<()> {
         let mut active = self.active.lock().unwrap();
+        #[cfg(target_os = "linux")]
+        let wine_cleanup = if active.kind.is_some() {
+            Some((active.proton_path.clone(), active.wine_prefix.clone()))
+        } else {
+            None
+        };
         if active.kind.is_some() {
             active.cancelled = true;
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
-                child.kill().context("Stopping vodka.exe")?;
+                #[cfg(unix)]
+                {
+                    let pgid = -(child.id() as libc::pid_t);
+                    unsafe {
+                        libc::kill(pgid, libc::SIGTERM);
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                    if child.try_wait()?.is_none() {
+                        unsafe {
+                            libc::kill(pgid, libc::SIGKILL);
+                        }
+                        let _ = child.kill();
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    child.kill().context("Stopping vodka.exe")?;
+                }
+            }
+        }
+        drop(active);
+        #[cfg(target_os = "linux")]
+        if let Some((Some(proton), Some(prefix))) = wine_cleanup {
+            let wineserver = proton.join("files/bin/wineserver");
+            if wineserver.is_file() {
+                let effective_prefix = if prefix.join("pfx/system.reg").is_file()
+                    || prefix.join("pfx").is_dir()
+                {
+                    prefix.join("pfx")
+                } else {
+                    prefix
+                };
+                let _ = command(&wineserver)
+                    .arg("-k")
+                    .env("WINEPREFIX", &effective_prefix)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
             }
         }
         Ok(())
@@ -1252,6 +1848,18 @@ impl Runner {
             kind: Some(kind),
             child: None,
             cancelled: false,
+            #[cfg(target_os = "linux")]
+            proton_path: if !config.paths.proton_path.as_os_str().is_empty() {
+                Some(config.paths.proton_path.clone())
+            } else {
+                config::find_proton_installations().into_iter().next().map(|p| p.path)
+            },
+            #[cfg(target_os = "linux")]
+            wine_prefix: Some(if !config.paths.wine_prefix.as_os_str().is_empty() {
+                config.paths.wine_prefix.clone()
+            } else {
+                config::default_wine_prefix()
+            }),
         };
         drop(active);
         let runner = self.clone();
@@ -1262,7 +1870,7 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
-            let result = runner.run(first, &config, &root, nvidia, &mut output);
+            let result = runner.run(first, &config, &root, nvidia, &logs, &mut output);
             if kind == Kind::Play && config.launch.auto_minimize {
                 if let Some(window) = output.app.get_webview_window("main") {
                     let _ = window.unminimize();
@@ -1280,13 +1888,13 @@ impl Runner {
                 }
             } else {
                 match result {
-                    Ok(report) if report.exit.success() && report.compatibility_mode => {
+                    Ok(report) if report.succeeded() && report.compatibility_mode => {
                         "Shader translation finished in compatibility mode".into()
                     }
                     Ok(report)
-                        if (report.exit.success()
+                        if (report.succeeded()
                             && report.diagnostics.preparation.incomplete())
-                            || (report.exit.code() == Some(1)
+                            || (report.exit_code() == Some(1)
                                 && report.diagnostics.preparation.cache_error) =>
                     {
                         output.status.failed = true;
@@ -1296,20 +1904,20 @@ impl Runner {
                         }
                         "Shader preparation incomplete".into()
                     }
-                    Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
-                    Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
+                    Ok(report) if report.succeeded() => format!("{} finished", kind.label()),
+                    Ok(report) if kind == Kind::Profile && report.exit_code() == Some(3) => {
                         "NVIDIA shader profile needs no changes".into()
                     }
                     Ok(report) => {
                         output.status.failed = true;
-                        if kind == Kind::Profile && report.exit.code() == Some(2) {
+                        if kind == Kind::Profile && report.exit_code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
                             let (message, startup_error) =
                                 diagnose_exit(kind, &report, &root, &config.paths.data_dir);
                             output.status.startup_error = startup_error;
                             if let Some(hint) =
-                                report.diagnostics.archive_hint(kind, report.exit.code())
+                                report.diagnostics.archive_hint(kind, report.exit_code())
                             {
                                 output.note(message);
                                 hint.to_owned()
@@ -1337,6 +1945,7 @@ impl Runner {
         config: &Config,
         root: &Path,
         nvidia: bool,
+        logs_dir: &Path,
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
@@ -1363,36 +1972,40 @@ impl Runner {
                 if nvidia {
                     ensure_nvprofile(&config.paths.larp_exe, root, output);
                 }
+                #[cfg(target_os = "linux")]
+                {
+                    match apply_vodka_win11_appdefault(config) {
+                        Ok(true) => output.note("Registered HKCU\\Software\\Wine\\AppDefaults\\vodka.exe = win11 for AMD FSR Frame Generation."),
+                        Ok(false) => {}
+                        Err(err) => output.note(format!("Note: could not verify vodka.exe Win11 AppDefaults ({err:#}); continuing.")),
+                    }
+                }
             }
             Kind::Shaders => {
                 warn_foreign_shaders(config, root, output);
                 first
                     .arg("prepare-shaders")
-                    .arg(&config.paths.game_dir)
+                    .arg(env_path(&config.paths.game_dir))
                     .args(prepare_args(&config.launch.prepare_mode));
             }
             Kind::Profile => {
                 first.arg("nvprofile");
             }
         };
-        let report = self.execute(
-            first,
-            output,
-            kind == Kind::Play && config.launch.auto_minimize,
-        )?;
+        let report = self.execute(first, root, logs_dir, output, kind == Kind::Play && config.launch.auto_minimize)?;
         if kind == Kind::Profile
-            && report.exit.code() == Some(2)
+            && report.exit_code() == Some(2)
             && !self.active.lock().unwrap().cancelled
         {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
                 let mut recheck = prepare_command(config, root, kind)?;
                 recheck.arg("nvprofile");
-                return self.execute(recheck, output, false);
+                return self.execute(recheck, root, logs_dir, output, false);
             }
         }
         if kind == Kind::Shaders
-            && !report.exit.success()
+            && !report.succeeded()
             && report.unknown_prepare
             && !self.active.lock().unwrap().cancelled
         {
@@ -1407,9 +2020,9 @@ impl Runner {
             let mut fallback = prepare_command(config, root, kind)?;
             fallback
                 .arg("translate")
-                .arg(&config.paths.game_dir)
+                .arg(env_path(&config.paths.game_dir))
                 .args(prepare_args(&config.launch.prepare_mode));
-            let mut report = self.execute(fallback, output, false)?;
+            let mut report = self.execute(fallback, root, logs_dir, output, false)?;
             report.compatibility_mode = true;
             return Ok(report);
         }
@@ -1418,10 +2031,14 @@ impl Runner {
 
     fn execute(
         &self,
-        mut command: Command,
+        #[allow(unused_mut)] mut command: Command,
+        #[allow(unused_variables)] root: &Path,
+        #[allow(unused_variables)] logs_dir: &Path,
         output: &mut Output,
         minimize_window: bool,
     ) -> Result<RunReport> {
+        #[cfg(target_os = "linux")]
+        let (mut command, live_batch) = wrap_linux_umu_batch(command, root, logs_dir)?;
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
         let started = SystemTime::now()
@@ -1449,6 +2066,20 @@ impl Runner {
         }
         let (send, receive) = mpsc::channel();
         let error_send = send.clone();
+        #[cfg(target_os = "linux")]
+        let child_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(target_os = "linux")]
+        let win_exit_slot: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
+        #[cfg(target_os = "linux")]
+        let _batch_guard = if let Some((live_log, guard)) = live_batch {
+            let tail_send = send.clone();
+            let done_flag = Arc::clone(&child_done);
+            let exit_slot = Arc::clone(&win_exit_slot);
+            thread::spawn(move || tail_live_log(live_log, tail_send, done_flag, exit_slot));
+            Some(guard)
+        } else {
+            None
+        };
         thread::spawn(move || read_lines(stdout, "stdout", send));
         thread::spawn(move || read_lines(stderr, "stderr", error_send));
         let mut unknown_prepare = false;
@@ -1504,6 +2135,8 @@ impl Runner {
                     .unwrap()
                     .try_wait()?;
                 if exit.is_some() {
+                    #[cfg(target_os = "linux")]
+                    child_done.store(true, std::sync::atomic::Ordering::Release);
                     exited_at = Some(Instant::now());
                 }
             }
@@ -1515,8 +2148,13 @@ impl Runner {
             }
         }
         self.active.lock().unwrap().child = None;
+        #[cfg(target_os = "linux")]
+        let windows_exit_code = *win_exit_slot.lock().unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let windows_exit_code = None;
         Ok(RunReport {
             exit: exit.unwrap(),
+            windows_exit_code,
             pid,
             started,
             unknown_prepare,
@@ -1573,7 +2211,7 @@ fn diagnose_exit(
     data_dir: &Path,
 ) -> (String, Option<StartupError>) {
     let tail = crash_tail(report, root, data_dir);
-    let code = report.exit.code();
+    let code = report.exit_code();
     let diagnostics = &report.diagnostics;
     // Keep the original diagnosis in launcher.log even when the UI offers recovery.
     let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
@@ -1595,6 +2233,24 @@ fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
         "{} stopped on an internal VODKA error{code}: {at}. Update VODKA to the latest version; if it still happens, report it on GitHub with your logs (Console → Open Logs Folder).",
         kind.label()
     )
+}
+
+fn extract_ntstatus_from_tail(lower: &str) -> Option<u32> {
+    for (needle, status) in [
+        ("0xc00000fd", 0xC000_00FD),
+        ("0x887a0005", 0x887A_0005),
+        ("0x887a0006", 0x887A_0006),
+        ("0x887a0007", 0x887A_0007),
+        ("0xe06d7363", 0xE06D_7363),
+        ("0xc0000409", 0xC000_0409),
+        ("0x80000003", 0x8000_0003),
+        ("0xc0000005", 0xC000_0005),
+    ] {
+        if lower.contains(needle) {
+            return Some(status);
+        }
+    }
+    None
 }
 
 /// Match only the last unhandled exception header, never a caller or a
@@ -1657,11 +2313,23 @@ fn removal_reason(header: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
+fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String {
+    diagnose_run(kind, code, None, crash_tail)
+}
+
 fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: &str) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
     };
-    let hex = raw as u32;
+    let lower = crash_tail.to_ascii_lowercase();
+    let mut hex = raw as u32;
+    // On Linux, waitpid() truncates 32-bit Windows NTSTATUS exit codes to 8 bits.
+    if hex <= 0xFF
+        && let Some(recovered) = extract_ntstatus_from_tail(&lower)
+    {
+        hex = recovered;
+    }
     if kind == Kind::Play
         && hex == 0xC000_0409
         && let Some(import) = loader_failure_header(crash_tail).and_then(trapped_import)
@@ -1679,12 +2347,18 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
         return format!("GPU failure (0x887A0005). {reason}.");
     }
     if matches!(hex, 0x887A_0005..=0x887A_0007) {
-        return format!(
-            "GPU failure (0x{hex:08X}). Check the driver and see launcher.log for details."
-        );
+        if cfg!(target_os = "linux") {
+            return format!(
+                "GPU failure (0x{hex:08X}): On AMD RADV, ensure Async Compute is Off, Mesa RADV is up to date, and VKD3D_FILTER_DEVICE_NAME pins your discrete GPU. Try RADV_DEBUG=bvh4 if RT hangs occur."
+            );
+        }
+        return format!("GPU failure (0x{hex:08X}). Check the driver and see launcher.log for details.");
     }
     let lower = crash_tail.to_ascii_lowercase();
     if commit_failure(&lower) {
+        if cfg!(target_os = "linux") {
+            return "Out of virtual memory (os error 1455 / OOM): Increase Linux swap/zram, raise vm.max_map_count, and close heavy background apps.".into();
+        }
         return "Windows ran out of virtual memory / pagefile (os error 1455): Your Windows commit limit was exhausted. Set Windows pagefile to System Managed in PC Setup (with 20+ GB free on your Windows drive), close heavy background apps, and restart Windows.".into();
     }
     if lower.contains("llvm error: out of memory") {
@@ -1717,6 +2391,9 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
         (name.starts_with("larp-image-") && name.ends_with(".dll")).then_some(offset)
     });
     match hex {
+        0xC000_00FD => {
+            "Stack Overflow (0xC00000FD) in shader compiler: Ensure GE-Proton11-16+ is selected or increase LARP_WORKER_STACK_MB (default 64 MiB under Wine/Proton).".into()
+        }
         0xC000_001D => {
             let location = site
                 .map(|(name, offset)| format!(" at {name}+0x{offset:x}"))
@@ -1730,23 +2407,36 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
             "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.".into()
         }
         0xC000_0005 if kind == Kind::Shaders => {
-            "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
+            "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, check free memory/swap, and close other heavy apps.".into()
         }
         0xC000_0005 => {
             if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
-            } else if module == "amdxc64.dll" {
-                "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
+            } else if module == "amdxc64.dll" || lower.contains("radv") || lower.contains("dxil-spirv") {
+                if cfg!(target_os = "linux") {
+                    "Crash (0xC0000005 in AMD / RADV shader compiler): Update Mesa RADV (26.3.1+) and GE-Proton11-16+, clear the cache folder, and try again.".into()
+                } else {
+                    "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
+                }
             } else if matches!(module, "nvwgf2umx.dll" | "sl.interposer.dll") || module.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if game_offset.is_some() {
-                "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
+                "Crash (0xC0000005 inside game code): Verify your game .rpf files are not corrupted and check crashes.log in Open Logs Folder.".into()
+            } else if cfg!(target_os = "linux") {
+                "Crash (0xC0000005 access violation): Check PC Setup (GE-Proton11-16+, Mesa RADV 26.3.1+, discrete GPU pinned) and inspect crashes.log in Open Logs Folder.".into()
             } else {
                 "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
             }
         }
         0xC000_0409 => {
-            format!("{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (Console → Open Logs Folder).", kind.label())
+            if cfg!(target_os = "linux") {
+                format!(
+                    "{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (Console → Open Logs Folder) and verify VKD3D_FILTER_DEVICE_NAME pins your discrete GPU.",
+                    kind.label()
+                )
+            } else {
+                format!("{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (Console → Open Logs Folder).", kind.label())
+            }
         }
         0x8000_0003 => {
             if game_offset == Some(0x3e42541) {
@@ -2303,6 +2993,7 @@ mod tests {
             exit: ExitStatus::from_raw(1 << 8),
             #[cfg(windows)]
             exit: ExitStatus::from_raw(1),
+            windows_exit_code: None,
             pid: 42,
             started: 17,
             unknown_prepare: false,
@@ -2925,7 +3616,7 @@ mod tests {
         ] {
             fs::write(game.join(file), file.as_bytes()).unwrap();
         }
-        assert!(!is_managed_larp_env(RAW_MOUSE_THREAD));
+        assert!(is_managed_larp_env(RAW_MOUSE_THREAD));
         for (kind, value) in [
             (Kind::Play, Some("1")),
             (Kind::Play, Some("0")),
@@ -3004,7 +3695,7 @@ mod tests {
                 .find(|(key, _)| *key == "LARP_CACHE_DIR")
                 .unwrap()
                 .1;
-            assert_eq!(path, Some(cache.as_os_str()));
+            assert_eq!(path, Some(env_path(&cache).as_os_str()));
             assert!(shaders.is_dir());
         }
     }
@@ -3055,7 +3746,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 child_env(&child, "LARP_DATA_DIR"),
-                Some(cfg.paths.data_dir.as_os_str())
+                Some(env_path(&cfg.paths.data_dir).as_os_str())
             );
             assert_eq!(child_env(&child, "LARP_RT").is_some(), shared);
             assert_eq!(child_env(&child, "LARP_DLSS_PATH").is_some(), shared);
@@ -3072,11 +3763,19 @@ mod tests {
         cfg.launch.prepare_mode = "balanced".into();
         let check = |cfg: &Config, keys: &[&str]| {
             let prep = prepare_command_for_adapter(cfg, root, Kind::Shaders, None).unwrap();
+            #[cfg(not(target_os = "linux"))]
             assert!(prep.get_args().next().is_none());
+            #[cfg(target_os = "linux")]
+            assert!(!prep.get_args().any(|arg| arg == "--execute" || arg == "run"));
             assert!(child_env(&prep, "LARP_MNK_BINDINGS").is_none());
             assert!(!root.join(MFG_UI_INI).exists());
             let play = prepare_command(cfg, root, Kind::Play).unwrap();
             for &key in keys {
+                if cfg!(target_os = "linux") && matches!(key, "LARP_STREAMLINE_DIR" | "LARP_MFG_UNLOCKER") {
+                    assert!(child_env(&play, key).is_none());
+                    assert!(child_env(&prep, key).is_none());
+                    continue;
+                }
                 let value = child_env(&play, key).unwrap_or_else(|| panic!("Play missing {key}"));
                 assert_eq!(child_env(&prep, key), Some(value), "{key}");
             }
@@ -3126,7 +3825,7 @@ mod tests {
                 "LARP_D3D12_DRED",
             ],
         );
-        assert!(root.join(MFG_UI_INI).is_file());
+        assert_eq!(root.join(MFG_UI_INI).is_file(), !cfg!(target_os = "linux"));
     }
 
     #[test]
@@ -3141,7 +3840,7 @@ mod tests {
         fs::write(root.join("streamline/sl.interposer.dll"), b"marker").unwrap();
         let prep = prepare_command_for_adapter(&cfg, root, Kind::Shaders, None).unwrap();
         assert!(child_env(&prep, "LARP_MFG_UNLOCKER").is_none());
-        assert!(prepare_command(&cfg, root, Kind::Play).is_err());
+        assert_eq!(prepare_command(&cfg, root, Kind::Play).is_err(), !cfg!(target_os = "linux"));
 
         fs::write(&cfg.launch.mfg_unlocker, b"marker").unwrap();
         let ini = settings::path(&cfg.paths.data_dir);
@@ -3187,15 +3886,25 @@ mod tests {
                 .and_then(|(_, v)| v.map(PathBuf::from))
                 .unwrap()
         };
+        let expected = |path: &Path| {
+            #[cfg(target_os = "linux")]
+            {
+                PathBuf::from(to_wine_path(path))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                path.to_path_buf()
+            }
+        };
         let default = game.join("bindings.ini");
-        assert_eq!(selected(&config), default);
+        assert_eq!(selected(&config), expected(&default));
         assert!(default.is_file() && !config.paths.bindings.exists());
         fs::write(&default, b"existing custom bindings").unwrap();
-        assert_eq!(selected(&config), default);
+        assert_eq!(selected(&config), expected(&default));
         assert_eq!(fs::read(&default).unwrap(), b"existing custom bindings");
         config.paths.bindings = root.join("custom.ini");
         fs::write(&config.paths.bindings, b"custom").unwrap();
-        assert_eq!(selected(&config), config.paths.bindings);
+        assert_eq!(selected(&config), expected(&config.paths.bindings));
         config.paths.bindings = game.join(GAME_EXE);
         let err = prepare_command(&config, root, Kind::Play).unwrap_err();
         assert!(format!("{err:#}").contains("Key bindings file"));
@@ -3238,20 +3947,20 @@ mod tests {
         // for a read-only one): Play makes the defaults in the data folder, and the
         // Keybinds tab edits them there.
         fs::create_dir(&in_game).unwrap();
-        assert_eq!(play(), in_data);
+        assert_eq!(play(), PathBuf::from(env_path(&in_data)));
         assert_eq!(tab(), in_data);
 
         // The file in use stays in use once the game folder can be written again.
         fs::remove_dir(&in_game).unwrap();
         fs::write(&in_data, b"edited bindings").unwrap();
-        assert_eq!(play(), in_data);
+        assert_eq!(play(), PathBuf::from(env_path(&in_data)));
         assert_eq!(tab(), in_data);
         assert!(!in_game.exists());
         assert_eq!(fs::read(&in_data).unwrap(), b"edited bindings");
 
         // A file in the game folder comes first for both.
         fs::write(&in_game, b"custom bindings").unwrap();
-        assert_eq!(play(), in_game);
+        assert_eq!(play(), PathBuf::from(env_path(&in_game)));
         assert_eq!(tab(), in_game);
     }
 
@@ -3287,9 +3996,10 @@ mod tests {
             env[std::ffi::OsStr::new("LARP_DLSS_INT8")],
             Some(std::ffi::OsStr::new("m-int8"))
         );
+        let expected_dir = env_path(&runtime);
         assert_eq!(
             env[std::ffi::OsStr::new("LARP_DLSS_INT8_DIR")],
-            Some(runtime.as_os_str())
+            Some(expected_dir.as_os_str())
         );
     }
 
@@ -3327,7 +4037,8 @@ mod tests {
         fs::write(&mfg, b"dll").unwrap();
 
         let mut launch = config::LaunchOptions::default();
-        assert!(launch.use_mfg_unlocker);
+        assert_eq!(launch.use_mfg_unlocker, !cfg!(target_os = "linux"));
+        launch.use_mfg_unlocker = true;
         assert_eq!(
             resolve_mfg_unlocker(&root, &game, &launch, false).unwrap(),
             None
@@ -3576,40 +4287,19 @@ mod tests {
         }
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        let config = Config {
-            paths: config::Paths {
-                game_dir: game,
-                larp_exe: root.join("vodka.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
         let ini = root.join(MFG_UI_INI);
         let ansi = b"[Overlay]\r\nLayoutScale=1.5\r\nFont=Caf\xe9\r\n[Hotkeys]\r\nMenu=45\r\n";
         fs::write(&ini, ansi).unwrap();
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        assert!(
-            child
-                .get_envs()
-                .any(|(key, value)| key == "LARP_MFG_UNLOCKER" && value.is_some())
-        );
+        mark_mfg_menu_seen(&root);
         assert_eq!(fs::read(&ini).unwrap(), ansi);
 
         // A missing file is still created, and a readable one still updated.
         fs::remove_file(&ini).unwrap();
-        prepare_command(&config, &root, Kind::Play).unwrap();
-        assert_eq!(
-            fs::read(&ini).unwrap(),
-            b"[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
-        );
+        mark_mfg_menu_seen(&root);
+        assert_eq!(fs::read(&ini).unwrap(), b"[Overlay]\r\nFirstLaunchMenuShown=1\r\n");
         fs::write(&ini, b"[Overlay]\r\nLayoutScale=1.5\r\n").unwrap();
-        prepare_command(&config, &root, Kind::Play).unwrap();
-        assert_eq!(
-            fs::read(&ini).unwrap(),
-            b"[Overlay]\r\nLayoutScale=1.5\r\nFirstLaunchMenuShown=1\r\n"
-        );
+        mark_mfg_menu_seen(&root);
+        assert_eq!(fs::read(&ini).unwrap(), b"[Overlay]\r\nLayoutScale=1.5\r\nFirstLaunchMenuShown=1\r\n");
     }
 
     #[test]
@@ -3625,6 +4315,42 @@ mod tests {
         assert_eq!(
             ps_single_quote("\u{2018}a\u{201A}b\u{201B}"),
             "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'"
+        );
+    }
+
+    #[test]
+    fn wine_path_conversion_and_truncated_linux_exit_recovery() {
+        assert_eq!(
+            to_wine_path(Path::new("/home/user/Games/Grand Theft Auto VI/game")),
+            r"Z:\home\user\Games\Grand Theft Auto VI\game"
+        );
+        assert_eq!(to_wine_path(Path::new(r"Z:\already\wine")), r"Z:\already\wine");
+        // Linux waitpid truncates 0x887A0005 to 5; recover full code from crash tail.
+        let msg = diagnose_exit_code(Kind::Play, Some(5), "Device removed: 0x887A0005");
+        assert!(msg.contains("0x887A0005"), "{msg}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_batch_quoting_pv_filtering_and_exit_sentinel() {
+        assert_eq!(cmd_quote_arg("--console"), "--console");
+        assert_eq!(
+            cmd_quote_arg(r"Z:\home\user\Grand Theft Auto VI\game_scarlett_master.exe"),
+            r#""Z:\home\user\Grand Theft Auto VI\game_scarlett_master.exe""#
+        );
+        assert_eq!(cmd_quote_arg("100%"), "100%%");
+        assert!(is_standard_pv_path(Path::new("/home/user/Games")));
+        assert!(is_standard_pv_path(Path::new("/tmp/vodka")));
+        assert!(!is_standard_pv_path(Path::new("/mnt/games/gtavi")));
+        assert!(!is_standard_pv_path(Path::new("/run/media/user/NVMe/gtavi")));
+        assert_eq!(parse_exit_sentinel("__VODKA_EXIT_CODE__=0"), Some(0));
+        assert_eq!(
+            parse_exit_sentinel("__VODKA_EXIT_CODE__=-1073741819"),
+            Some(0xC000_0005_u32 as i32)
+        );
+        assert_eq!(
+            parse_exit_sentinel("__VODKA_EXIT_CODE__=2289696773"),
+            Some(0x887A_0005_u32 as i32)
         );
     }
 }

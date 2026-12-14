@@ -1,4 +1,10 @@
-# VODKA
+# VODKA (Linux + AMD Radeon Edition)
+
+> **Linux + AMD Radeon (RDNA 2 / 3 / 4 · Mesa RADV · GE-Proton) Fork** — Synced with upstream **[skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.7.0**. Includes a native Linux GTK3/WebKit2GTK launcher, universal RDNA 2/3/4 defaults (FSR 3.1 on RX 6000/7000, native FP8 FSR 4.1.1 on RX 9000) + FSR 2× Frame Gen, v0.6.x texture-streaming & aiming/zooming micro-stutter fixes, and the RADV open-mouth / facial animation fix (`0aa7934094794dbf` + `LARP_COHERENT_VIEWS=1` + partial-wave FP16 `half_sum`).
+>
+> **See [`README-LINUX-AMD.md`](README-LINUX-AMD.md)** for Linux + AMD installation and quick-start instructions.
+
+---
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
@@ -215,6 +221,8 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | Variable | Effect |
 | --- | --- |
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
+| `LARP_ALLOCATOR_TRIM=1` | Experimental command-allocator trimming and rotation. Off by default; requires further testing during movement and traversal. See [allocator options](linux/README.md#experimental-command-allocator-options). |
+| `LARP_ALLOCATOR_SPLIT=1` | Experimental separate allocator pools for small command lists. Off by default; its benefit over trimming alone is unproven. See [allocator options](linux/README.md#experimental-command-allocator-options). |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
