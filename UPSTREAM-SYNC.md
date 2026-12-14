@@ -91,7 +91,32 @@ git push
 ```
 
 CI runs after the resolution is pushed. The next hourly sync refreshes the base
-if necessary and enables auto-merge. For failed checks, fix the existing PR head
+if necessary. Once the destination is included, it updates the generated source
+version blocks in `README.md`, `README-LINUX-AMD.md` and `linux/README.md`, then
+enables auto-merge. An asynchronous base refresh defers the README update to the
+following run. The README commit triggers CI again before merge.
+
+Source versions come from the three launcher manifests and the matching changelog
+heading in the PR's fixed upstream snapshot, not the newest upstream release.
+Each README describes only its own destination; one branch can lag behind the
+other. Archive examples, benchmark results and historical credits are not rewritten.
+The sync job reads candidate files as data using `git show`; it does not run
+candidate code with its write token. GitHub creates the documentation commit as
+the authenticated App, atomically requiring the expected PR head. A concurrent
+push stops the update and auto-merge request. Git identities are not overridden.
+
+The required automation check rejects stale source-version blocks. To refresh
+them manually from a checkout containing the upstream snapshot:
+
+```bash
+python3 scripts/readme_versions.py --branch main --upstream FULL_UPSTREAM_COMMIT_SHA
+python3 scripts/readme_versions.py --check --branch main
+```
+
+Use `--branch zen3` for that destination. These commands modify or check only
+the marked README blocks; missing markers or inconsistent manifests fail clearly.
+
+For failed checks, fix the existing PR head
 and push normally. New upstream commits wait until that PR finishes. If a push
 or base update races another change, the run fails safely and retries next hour.
 If a PR was closed accidentally, reopen it; do not create replacement sync PRs.
@@ -109,5 +134,7 @@ in Actions when needed. See [scheduled workflow behavior](https://docs.github.co
 
 ```bash
 python3 -m unittest discover -s scripts/tests -p 'test_sync_upstream.py' -v
+python3 -m unittest discover -s scripts/tests -p 'test_readme_versions.py' -v
+python3 scripts/readme_versions.py --check --branch main
 go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 .github/workflows/sync-upstream.yml .github/workflows/fork-checks.yml
 ```

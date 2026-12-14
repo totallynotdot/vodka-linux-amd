@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """Open ancestry-preserving upstream PRs. Never run candidate code with write credentials."""
 import argparse
+import base64
 import json
 import os
+import re
 import subprocess
 import tempfile
+
+from readme_versions import release_info, updates as readme_updates
 
 REPO = "totallynotdot/vodka-linux-amd"
 UPSTREAM = "https://github.com/skuza-oss/vodka.git"
 MARKER = "<!-- vodka-upstream-sync -->"
 
 
-def run(*args, cwd=None, data=None):
+def run(*args, cwd=None, data=None, strip=True):
     result = subprocess.run(args, cwd=cwd, input=data, text=True, capture_output=True)
     if result.returncode:
         raise RuntimeError(f"{args[0]} failed: {result.stderr.strip()}")
-    return result.stdout.strip()
+    return result.stdout.strip() if strip else result.stdout
 
 
 def api(path, method="GET", payload=None):
@@ -66,6 +70,40 @@ def report(message):
             out.write(message + "\n\n")
 
 
+def refresh_readmes(repo, branch, source, pr):
+    """Read candidate data, but run only this trusted default-branch code."""
+    snapshot = re.search(r"Merge skuza-oss/vodka commit `([0-9a-f]{40})`", pr.get("body") or "")
+    if not snapshot or not ancestor(repo, snapshot[1], source):
+        raise RuntimeError("Sync PR has no valid, included upstream snapshot")
+    read = lambda path: run("git", "show", f"{source}:{path}", cwd=repo, strip=False)
+    upstream_read = lambda path: run("git", "show", f"{snapshot[1]}:{path}", cwd=repo, strip=False)
+    if release_info(read)[0] != release_info(upstream_read)[0]:
+        raise RuntimeError("PR version differs from its fixed upstream snapshot")
+    changed = readme_updates(read, branch, snapshot[1])
+    if not changed:
+        return source
+    # GitHub attributes this commit to the authenticated App. No Git identity
+    # overrides, candidate checkout, force push, or non-atomic ref update.
+    payload = {
+        "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        "variables": {"input": {
+            "branch": {"repositoryNameWithOwner": REPO, "branchName": pr["head"]["ref"]},
+            "expectedHeadOid": source,
+            "message": {"headline": f"docs: refresh {branch} source version after upstream sync"},
+            "fileChanges": {"additions": [
+                {"path": path, "contents": base64.b64encode(text.encode()).decode()}
+                for path, text in changed.items()
+            ]},
+        }},
+    }
+    result = json.loads(run("gh", "api", "graphql", "--input", "-", data=json.dumps(payload)))
+    if result.get("errors"):
+        raise RuntimeError(f"README commit failed: {result['errors']}")
+    commit = result["data"]["createCommitOnBranch"]["commit"]["oid"]
+    report(f"{branch}: refreshed README source versions on PR #{pr['number']}; checks will rerun.")
+    return commit
+
+
 def sync(repo, branch, upstream, prs, dry_run):
     pr = active_pr(prs, branch)
     if pr and pr["state"] == "closed":
@@ -108,8 +146,13 @@ def sync(repo, branch, upstream, prs, dry_run):
     if not ancestor(repo, target, source):
         api(f"pulls/{pr['number']}/update-branch", "PUT", {"expected_head_sha": source})
         report(f"{branch}: refreshed PR #{pr['number']} with current destination; checks will rerun.")
+        # update-branch is asynchronous. Process its new head on the next run
+        # before writing README blocks or enabling auto-merge.
+        return
+    source = refresh_readmes(repo, branch, source, pr)
     # Native auto-merge enforces required checks; never use --admin.
-    run("gh", "pr", "merge", str(pr["number"]), "--repo", REPO, "--auto", "--merge")
+    run("gh", "pr", "merge", str(pr["number"]), "--repo", REPO, "--auto", "--merge",
+        "--match-head-commit", source)
     report(f"{branch}: auto-merge requested for PR #{pr['number']} (required checks must pass).")
 
 
@@ -135,7 +178,7 @@ def main():
         for branch in ("main", "zen3") if args.target == "both" else (args.target,):
             try:
                 sync(directory, branch, upstream, prs, args.dry_run)
-            except (RuntimeError, KeyError) as error:
+            except (RuntimeError, KeyError, ValueError) as error:
                 failures.append(branch)
                 report(f"{branch}: ERROR: {error}")
     if failures:
