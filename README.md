@@ -1,5 +1,14 @@
 # VODKA (Linux + AMD Radeon & Zen 3 Edition)
 
+> [!IMPORTANT]
+> **This fork is archived. Use [upstream VODKA](https://github.com/skuza-oss/vodka).**
+>
+> Upstream now supports Linux, so this fork is no longer maintained. For current code, downloads, and setup instructions, visit the [upstream repository](https://github.com/skuza-oss/vodka), [Linux guide](https://github.com/skuza-oss/vodka/blob/main/linux/README.md), and [releases](https://github.com/skuza-oss/vodka/releases).
+
+The documentation below is retained as a historical reference for this archived branch.
+
+---
+
 <!-- vodka-source-version:start -->
 **Current source on `zen3`: VODKA v0.7.1** — Particle fix, Linux launcher, shader preparation and stability.
 
