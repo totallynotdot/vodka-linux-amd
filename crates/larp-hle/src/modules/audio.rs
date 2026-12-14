@@ -710,18 +710,19 @@ impl Context {
         unsafe { self.0.add(word).read_volatile() }
     }
 
-    fn set(self, word: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
-    }
-
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
         (self.get(word) >> shift) & ((1 << bits) - 1)
     }
 
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        // SAFETY: inside the context array; context words are 4-byte aligned.
+        let w = unsafe { std::sync::atomic::AtomicU32::from_ptr(self.0.add(word)) };
+        let _ = w.fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |v| Some((v & !mask) | ((value << shift) & mask)),
+        );
     }
 
     fn channels(self) -> usize {

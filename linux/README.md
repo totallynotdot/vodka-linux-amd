@@ -1,7 +1,7 @@
 # VODKA on Linux (experimental)
 
 <!-- vodka-source-version:start -->
-**Current source on `main`: VODKA v0.7.2** — Launcher redesign, shader performance, memory use and ray tracing stability.
+**Current source on `zen3`: VODKA v0.7.2** — Launcher redesign, shader performance, memory use and ray tracing stability.
 
 Upstream snapshot: [`eeb86aeed707`](https://github.com/skuza-oss/vodka/commit/eeb86aeed707beb080e1be68b2aec411ac8d9cbd). [v0.7.2 changelog](../CHANGELOG.md#072---launcher-redesign-shader-performance-memory-use-and-ray-tracing-stability). The native launcher uses the same version.
 
